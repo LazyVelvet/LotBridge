@@ -2,7 +2,7 @@
 
 Import `.blueprint` lots from The Sims 4 directly into Blender — no Sims 4 Studio and no running game required.
 
-> **Early experimental alpha (`v0.1.0-alpha`).** This is an early experimental release. Bugs, visual inconsistencies, and unexpected import failures are still possible. Even a single unusual detail in a lot may cause problems. Use at your own risk.
+> **Early experimental alpha (`v0.1.0-alpha`).** Visual glitches or import errors on unusual lots are still possible. LotBridge is strictly read-only — it never touches your save files and only reads your local game files and `.blueprint` lot files from `Tray`.
 
 | In game | In Blender |
 |---|---|
@@ -10,15 +10,17 @@ Import `.blueprint` lots from The Sims 4 directly into Blender — no Sims 4 Stu
 
 *Example lot built by **SKYSOUL8** (from the Gallery).*
 
+### 👉 [Download Latest Release (.zip)](https://github.com/LazyVelvet/LotBridge/releases/latest)
+
 ## Requirements
 
-- **Blender 3.4.1** (tested)
+- **Blender 3.4.1** (used for all development testing; tested once on **4.4.3** where import succeeded, though stability on 4.x is not guaranteed — see Compatibility below)
 - **Windows** (other operating systems are not tested)
 - A local installation of **The Sims 4**
 
 ## Installation
 
-1. Download **`LotBridge-v0.1.0-alpha.zip`** from **Releases**. Do not unpack it.
+1. Download **`LotBridge-v0.1.0-alpha.zip`** from **[Releases](https://github.com/LazyVelvet/LotBridge/releases/latest)**. Do not unpack it.
 2. In Blender, go to **Edit → Preferences → Add-ons → Install…** (**Install from Disk…** in Blender 4.2+) and select the downloaded `.zip`.
 3. Enable **Import-Export: LotBridge for The Sims 4**.
 
@@ -26,7 +28,7 @@ Import `.blueprint` lots from The Sims 4 directly into Blender — no Sims 4 Stu
 
 1. In the add-on preferences, set **Game Folder**. By default, **Cache Folder** is created inside Blender's configuration directory.
 2. Click **Rescan Game**. You only need to do this once, or after a game update.
-3. In The Sims 4, save a lot to your library. Its files will appear in `Documents/Electronic Arts/The Sims 4/Tray`.
+3. In The Sims 4, save a lot to your library. Its files will appear in `Documents/Electronic Arts/The Sims 4/Tray`. Sort the `Tray` folder by **Date modified** (newest first) to easily find the `.blueprint` file you just saved.
 4. Open **3D Viewport → Sidebar (`N`) → LotBridge**, click **Import .blueprint**, and select the desired `.blueprint` file.
 5. **Tip:** Switch the viewport to **Solid** mode before importing, then switch to **Material Preview** afterwards. This helps Blender stay responsive on large lots and systems with limited VRAM.
 
@@ -49,7 +51,7 @@ LotBridge imports a wide range of build-mode elements, objects, and environmenta
 
 ### Unsupported features
 
-- **Custom Content (CC)** from the game's `Mods` folder is not supported.
+- **Custom Content (CC)** from the game's `Mods` folder is not supported yet *(planned for a future update)*.
 - Animated objects and animation resources are not imported. This includes effects and interactions that require the game to be running.
 
 ### Known bugs and visual issues
@@ -73,8 +75,8 @@ LotBridge imports a wide range of build-mode elements, objects, and environmenta
 
 ## Compatibility
 
-- **Blender 3.4.1:** Tested (primary target).
-- **Blender 4.4.3:** Installation, game indexing, and import worked. Material Preview took a few minutes to load and stayed very laggy, even with reduced settings, on the author's old GPU (GeForce GT 610M, 1 GB VRAM). Not tested on newer hardware.
+- **Blender 3.4.1:** Tested (primary target used throughout development).
+- **Blender 4.4.3:** Tested once — installation, game indexing, and import succeeded, though overall stability on 4.x is not guaranteed. Material Preview took a few minutes to load and stayed very laggy, even with reduced settings, on the author's old GPU (GeForce GT 610M, 1 GB VRAM). Not tested on newer hardware.
 - **Blender 5.x:** Not tested, as it does not run on the author's computer.
 - Other Blender versions have not been tested.
 - **Windows:** Tested. macOS and Linux are not tested.
@@ -92,7 +94,7 @@ If the lot is not available in the Gallery, you can attach the `.blueprint` file
 
 ## Support
 
-LotBridge is free to use. Donation options may be added in the future.
+LotBridge is free to use. There are no donation links yet, as the project is still in early alpha, but support options will be added later.
 
 ## Credits
 
