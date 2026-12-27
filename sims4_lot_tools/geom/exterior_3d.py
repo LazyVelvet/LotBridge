@@ -25,6 +25,8 @@ SNAP_MODE_X = (1, 1, 0, -1, -1, -1, 0, 1)
 SNAP_EPS = 0.05
 MIN_GATE_LEN = 0.25
 HALF_LEN_TRIM = 0.0078125
+COLUMN_POST_EPS = 0.1
+COLUMN_GRID_EPS = 0.05
 
 EdgeKey = Tuple[Tuple[int, int], Tuple[int, int]]
 
@@ -374,6 +376,44 @@ def _occupied_wall_vertices(lot, level: int) -> Set[Tuple[int, int]]:
     return occ
 
 
+def _build_column_height_map(lot) -> Dict[Tuple[int, int, int], float]:
+    catalogs = getattr(lot, "catalogs", None)
+    if catalogs is None:
+        return {}
+    col_map: Dict[Tuple[int, int, int], float] = {}
+    for obj in getattr(lot, "objects", ()):
+        if not catalogs.has_ccol(obj.guid):
+            continue
+        gx = int(round(float(obj.pos[2])))
+        gy = int(round(float(obj.pos[0])))
+        if abs(float(obj.pos[2]) - gx) > COLUMN_GRID_EPS or abs(float(obj.pos[0]) - gy) > COLUMN_GRID_EPS:
+            continue
+        col_h = float(obj.scale) if obj.scale else 0.0
+        top_y = float(obj.pos[1]) + col_h
+        key = (gx, gy, int(obj.level))
+        prev = col_map.get(key)
+        if prev is None or top_y > prev:
+            col_map[key] = top_y
+    return col_map
+
+
+def _column_blocks_vertex(
+    col_map: Dict[Tuple[int, int, int], float],
+    vtx: Tuple[int, int],
+    level: int,
+    min_level: int,
+    threshold_y: float,
+) -> bool:
+    if not col_map:
+        return False
+    vx, vy = vtx
+    for lv in range(level, min_level - 1, -1):
+        top_y = col_map.get((vx, vy, lv))
+        if top_y is not None and top_y > threshold_y:
+            return True
+    return False
+
+
 def _split_segment_unit_steps(a: Tuple[int, int], b: Tuple[int, int]) -> List[Tuple[Tuple[int, int], Tuple[int, int]]]:
     dx = b[0] - a[0]
     dy = b[1] - a[1]
@@ -448,6 +488,8 @@ def build_exterior_3d_for_level(
     level_blocked = blocked_edges.get(level, set())
     chord_edges = build_arc_chord_edge_set(lot, level, tags=(2, 3))
     occ_verts = _occupied_wall_vertices(lot, level)
+    col_map = _build_column_height_map(lot)
+    col_min_lv = min((lv for _x, _y, lv in col_map), default=level)
 
     gate_verts: Set[Tuple[int, int]] = set()
     for ea, eb in level_blocked:
@@ -465,6 +507,30 @@ def build_exterior_3d_for_level(
             if _edge_key(ua, ub) in level_blocked:
                 continue
             fence_unit_edges.append((ua, ub, seg.style_inst))
+
+    fence_edge_h: Dict[Tuple[Tuple[int, int], Tuple[int, int]], Tuple[float, float]] = {}
+    fence_vtx_h: Dict[Tuple[int, int], float] = {}
+    for ua, ub, _style_inst in fence_unit_edges:
+        ha, hb = _fence_edge_heights(lot, level, ua, ub)
+        fence_edge_h[(ua, ub)] = (ha, hb)
+        if ua not in fence_vtx_h or ha > fence_vtx_h[ua]:
+            fence_vtx_h[ua] = ha
+        if ub not in fence_vtx_h or hb > fence_vtx_h[ub]:
+            fence_vtx_h[ub] = hb
+
+    fence_col_verts: Set[Tuple[int, int]] = set()
+    if col_map:
+        for vtx, vh in fence_vtx_h.items():
+            if _column_blocks_vertex(col_map, vtx, level, col_min_lv, vh + COLUMN_POST_EPS):
+                fence_col_verts.add(vtx)
+        for arc in getattr(lot, "arcs", ()):
+            if arc.level != level or not arc.styles.get("fence", 0):
+                continue
+            ah = _block_height_at_edge(lot, level, arc.pts[0], arc.pts[3], is_spandrel=False)
+            for ev in (arc.pts[0], arc.pts[3]):
+                if _column_blocks_vertex(col_map, ev, level, col_min_lv, ah + COLUMN_POST_EPS):
+                    fence_col_verts.add(ev)
+    fence_obj_verts = gate_verts | fence_col_verts
 
     force_post_verts: Set[Tuple[int, int]] = set()
     for ua, ub, style_inst in fence_unit_edges:
@@ -484,7 +550,7 @@ def build_exterior_3d_for_level(
                 force_post_verts.add(vtx)
 
     f_flag_verts, f_stub_verts = _plan_vertex_flags(
-        fence_unit_edges, occ_verts, gate_verts, force_post_verts=force_post_verts
+        fence_unit_edges, occ_verts, fence_obj_verts, force_post_verts=force_post_verts
     )
     post_candidates: Dict[Tuple[int, int], Tuple[int, float]] = {}  # pos -> (style_inst, max_h)
     for ua, ub, style_inst in fence_unit_edges:
@@ -500,7 +566,7 @@ def build_exterior_3d_for_level(
         if eff_v != 0 and mk == cat.lookup_edge_modl(is_diag, 0)[0]:
             pa, pb = ua, ub
         meshes = catalogs.get_best_modl_meshes(mk, variant_hash=cat.mat_variant)
-        ha, hb = _fence_edge_heights(lot, level, ua, ub)
+        ha, hb = fence_edge_h[(ua, ub)]
         h_start, h_end = (hb, ha) if pa == ub else (ha, hb)
         if meshes:
             # Blender (X=z_ts4, Y=x_ts4) -> TS4 (x=Y_bl, z=X_bl)
@@ -535,7 +601,29 @@ def build_exterior_3d_for_level(
                 continue
             sp_unit_edges.append((ua, ub, seg.style_inst))
 
-    s_flag_verts, s_stub_verts = _plan_vertex_flags(sp_unit_edges, occ_verts, set())
+    sp_edge_h: Dict[Tuple[Tuple[int, int], Tuple[int, int]], float] = {}
+    sp_vtx_h: Dict[Tuple[int, int], float] = {}
+    for ua, ub, _style_inst in sp_unit_edges:
+        h_m = _block_height_at_edge(lot, level, ua, ub, is_spandrel=True)
+        sp_edge_h[(ua, ub)] = h_m
+        if ua not in sp_vtx_h or h_m > sp_vtx_h[ua]:
+            sp_vtx_h[ua] = h_m
+        if ub not in sp_vtx_h or h_m > sp_vtx_h[ub]:
+            sp_vtx_h[ub] = h_m
+    sp_col_verts: Set[Tuple[int, int]] = set()
+    if col_map:
+        for vtx, ch_y in sp_vtx_h.items():
+            if _column_blocks_vertex(col_map, vtx, level, col_min_lv, ch_y - COLUMN_POST_EPS):
+                sp_col_verts.add(vtx)
+        for arc in getattr(lot, "arcs", ()):
+            if arc.level != level or not arc.styles.get("spandrel", 0):
+                continue
+            ah = _block_height_at_edge(lot, level, arc.pts[0], arc.pts[3], is_spandrel=True)
+            for ev in (arc.pts[0], arc.pts[3]):
+                if _column_blocks_vertex(col_map, ev, level, col_min_lv, ah - COLUMN_POST_EPS):
+                    sp_col_verts.add(ev)
+
+    s_flag_verts, s_stub_verts = _plan_vertex_flags(sp_unit_edges, occ_verts, sp_col_verts)
     sp_posts: Dict[Tuple[int, int], Tuple[int, float]] = {}
     for ua, ub, style_inst in sp_unit_edges:
         cat = catalogs.get_spandrel(style_inst)
@@ -550,7 +638,7 @@ def build_exterior_3d_for_level(
         if eff_v != 0 and mk == cat.lookup_edge_modl(is_diag, 0)[0]:
             pa, pb = ua, ub
         meshes = catalogs.get_best_modl_meshes(mk, variant_hash=cat.mat_variant)
-        h_m = _block_height_at_edge(lot, level, ua, ub, is_spandrel=True)
+        h_m = sp_edge_h[(ua, ub)]
         if meshes:
             ox, oz = float(pa[1]), float(pa[0])
             dx, dz = float(pb[1] - pa[1]), float(pb[0] - pa[0])
@@ -592,8 +680,8 @@ def build_exterior_3d_for_level(
                 fcat = catalogs.get_fence(f_inst)
                 if fcat is not None:
                     has_post_key = fcat.post[2] != 0
-                    end1 = (arc.pts[0] in occ_verts) or (arc.pts[0] in f_flag_verts) or (has_post_key and arc.pts[0] not in gate_verts)
-                    end2 = (arc.pts[3] in occ_verts) or (arc.pts[3] in f_flag_verts) or (has_post_key and arc.pts[3] not in gate_verts)
+                    end1 = (arc.pts[0] in occ_verts) or (arc.pts[0] in f_flag_verts) or (arc.pts[0] in fence_col_verts) or (has_post_key and arc.pts[0] not in fence_obj_verts)
+                    end2 = (arc.pts[3] in occ_verts) or (arc.pts[3] in f_flag_verts) or (arc.pts[3] in fence_col_verts) or (has_post_key and arc.pts[3] not in fence_obj_verts)
                     var = 0 if (end1 and end2) else (1 if (not end1 and end2) else (2 if (end1 and not end2) else 3))
                     mk = fcat.lookup_arc_modl(r_int, r_int, var)
                     mk_fb = fcat.lookup_arc_modl(r_int, r_int, 3) if var != 3 else mk
@@ -607,7 +695,7 @@ def build_exterior_3d_for_level(
                             p_meshes = catalogs.get_best_modl_meshes(fcat.post, variant_hash=fcat.mat_variant)
                             if p_meshes:
                                 for ev in (arc.pts[0], arc.pts[3]):
-                                    if ev in occ_verts or ev in gate_verts or ev in post_candidates:
+                                    if ev in occ_verts or ev in fence_obj_verts or ev in post_candidates:
                                         continue
                                     post_candidates[ev] = (f_inst, h_m)
                                     _add_ts4_mesh_transformed(
@@ -622,8 +710,8 @@ def build_exterior_3d_for_level(
                 seen_arc_s.add(akey)
                 scat = catalogs.get_spandrel(s_inst)
                 if scat is not None:
-                    end1 = arc.pts[0] in occ_verts
-                    end2 = arc.pts[3] in occ_verts
+                    end1 = (arc.pts[0] in occ_verts) or (arc.pts[0] in sp_col_verts)
+                    end2 = (arc.pts[3] in occ_verts) or (arc.pts[3] in sp_col_verts)
                     var = 0 if (end1 and end2) else (1 if (not end1 and end2) else (2 if (end1 and not end2) else 3))
                     mk = scat.lookup_arc_modl(r_int, r_int, var)
                     a_meshes = catalogs.get_best_modl_meshes(mk, variant_hash=scat.mat_variant)

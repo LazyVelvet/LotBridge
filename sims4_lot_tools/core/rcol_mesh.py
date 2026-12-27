@@ -11,6 +11,7 @@ SHADOW_MATD_SHADER = 0x21FE207D  # fnv32("ShadowMap") / shadow LOD MATD shader
 FNV_SHADOW_DECAL = 0x97EBBC70
 FNV_OCCLUDER = 0x071FD3D4
 FNV_BACKDROP = 0x3BACC0D7
+MLOD_FLAG_VISIBLE = 0x00100000
 
 FNV_FLAT_MIRROR = 0xA68D9E29               # fnv32("FlatMirror")
 FNV_PHONG = 0xB9105A6D                     # fnv32("Phong")
@@ -26,6 +27,7 @@ FNV_INSTANCED = 0x0CB82EB8
 FNV_RUG = 0x2A72B9A1
 FNV_ROOF = 0x7BD05F63
 FNV_WALL = 0x213D6300
+FNV_STAIR_RAILINGS = 0xBB85A5B7
 
 GLASS_SHADERS = frozenset((
     FNV_GLASS_FOR_OBJECTS,
@@ -57,7 +59,36 @@ PARAM_UV_SCALES = 0x420520E9            # float4
 PARAM_DIFFUSE_UV_SCALE = 0x2D4E507E     # float2 (CWAL/CFLR)
 PARAM_TRIM_UV_MODE = 0xB744DD5A
 
+PARAM_NORMAL_MAP = 0x6E56548A           # type=4, TGI (DST5 DXT5nm normal map)
+PARAM_OVERLAY_MAP = 0xDC75C12B
+PARAM_NORMAL_UV_SCALE = 0xBA2D1AB9      # float2
+PARAM_OVERLAY_UV_SCALE = 0xCFDEF198     # float2
+PARAM_NORMAL_MAP_SCALE = 0x3C45E334     # float1
+PARAM_SPECULAR_POWER = 0x3A4053CD       # float1
+PARAM_SPECULAR_STRENGTH = 0x4F457F95    # float1
+PARAM_WINDOW_TINT_COLOR = 0xB7836507
+
 DEFAULT_UV_SCALE = 1.0 / 32767.0
+
+
+@dataclass(frozen=True)
+class WaterMaterialInfo:
+    style_inst: int = 0
+    shader_hash: int = 0
+    diffuse_inst: int = 0
+    diffuse_grp: int = 0
+    normal_inst: int = 0
+    normal_grp: int = 0
+    overlay_inst: int = 0
+    overlay_grp: int = 0
+    diffuse_color: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
+    window_tint_color: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 0.3)
+    diffuse_uv_scale: Tuple[float, float] = (1.0, 1.0)
+    normal_uv_scale: Tuple[float, float] = (1.0, 1.0)
+    overlay_uv_scale: Tuple[float, float] = (1.0, 1.0)
+    normal_map_scale: float = 1.0
+    specular_power: float = 500.0
+    specular_strength: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -306,6 +337,123 @@ def parse_matd_resource(buf: bytes) -> Optional[MaterialInfo]:
     return None
 
 
+def _read_mtrl_tex_ref(d: bytes, doff: int, mend: int, is_mtnf: bool, int_tgis, ext_tgis) -> Tuple[int, int]:
+    if is_mtnf and doff + 4 <= mend:
+        ref_u32 = struct.unpack_from("<I", d, doff)[0]
+        inst, typ, grp = _resolve_tgi_ref(ref_u32, int_tgis, ext_tgis)
+        if inst and (typ == 0 or typ == 0x00B2D882):
+            return int(inst), int(grp)
+    elif not is_mtnf and doff + 16 <= mend:
+        inst, typ, grp = struct.unpack_from("<QII", d, doff)
+        if inst and (typ == 0 or typ == 0x00B2D882):
+            return int(inst), int(grp)
+    return 0, 0
+
+
+def parse_water_matd_resource(buf: bytes, style_inst: int = 0) -> Optional[WaterMaterialInfo]:
+    if not buf or len(buf) < 28:
+        return None
+    ch = rcol_parse_chunks(buf)
+    if not ch:
+        return None
+    int_tgis, ext_tgis = _rcol_parse_refs(buf)
+    for mpos, msz, mtag in ch:
+        if mtag != b"MATD" or msz < 16:
+            continue
+        shader_hash = int(struct.unpack_from("<I", buf, mpos + 0x0C)[0])
+        mtrl_off = mpos + 28
+        mend = mpos + msz
+        if mtrl_off + 16 > mend:
+            return None
+        mmagic = buf[mtrl_off:mtrl_off + 4]
+        if mmagic not in (b"MTRL", b"MTNF"):
+            return None
+        _ver, _data_len, n_params = struct.unpack_from("<3I", buf, mtrl_off + 4)
+        is_mtnf = (mmagic == b"MTNF")
+
+        diff_inst = diff_grp = 0
+        norm_inst = norm_grp = 0
+        over_inst = over_grp = 0
+        diff_col = (1.0, 1.0, 1.0, 1.0)
+        win_tint = (1.0, 1.0, 1.0, 0.3)
+        diff_uv = (1.0, 1.0)
+        norm_uv = (1.0, 1.0)
+        over_uv = (1.0, 1.0)
+        norm_scale = 1.0
+        spec_pow = 500.0
+        spec_str = 1.0
+
+        for idx in range(min(n_params, 256)):
+            ep = mtrl_off + (idx + 1) * 16
+            if ep + 16 > mend:
+                break
+            nh, ptype, _flags, pcount, data_off = struct.unpack_from("<IHHII", buf, ep)
+            doff = mtrl_off + data_off
+            if nh == PARAM_DIFFUSE_MAP and ptype == 4:
+                diff_inst, diff_grp = _read_mtrl_tex_ref(buf, doff, mend, is_mtnf, int_tgis, ext_tgis)
+            elif nh == PARAM_NORMAL_MAP and ptype == 4:
+                norm_inst, norm_grp = _read_mtrl_tex_ref(buf, doff, mend, is_mtnf, int_tgis, ext_tgis)
+            elif nh == PARAM_OVERLAY_MAP and ptype == 4:
+                over_inst, over_grp = _read_mtrl_tex_ref(buf, doff, mend, is_mtnf, int_tgis, ext_tgis)
+            elif nh == PARAM_DIFFUSE_TINT and ptype == 1 and pcount >= 3 and doff + 12 <= mend:
+                if pcount >= 4 and doff + 16 <= mend:
+                    r, g, b, a = struct.unpack_from("<4f", buf, doff)
+                    if np.isfinite(r) and np.isfinite(g) and np.isfinite(b) and np.isfinite(a):
+                        diff_col = (float(r), float(g), float(b), float(a))
+                else:
+                    r, g, b = struct.unpack_from("<3f", buf, doff)
+                    if np.isfinite(r) and np.isfinite(g) and np.isfinite(b):
+                        diff_col = (float(r), float(g), float(b), 1.0)
+            elif nh == PARAM_WINDOW_TINT_COLOR and ptype == 1 and pcount >= 4 and doff + 16 <= mend:
+                r, g, b, a = struct.unpack_from("<4f", buf, doff)
+                if np.isfinite(r) and np.isfinite(g) and np.isfinite(b) and np.isfinite(a):
+                    win_tint = (float(r), float(g), float(b), float(a))
+            elif nh == PARAM_DIFFUSE_UV_SCALE and ptype == 1 and pcount >= 2 and doff + 8 <= mend:
+                su, sv = struct.unpack_from("<2f", buf, doff)
+                if np.isfinite(su) and np.isfinite(sv):
+                    diff_uv = (float(su), float(sv))
+            elif nh == PARAM_NORMAL_UV_SCALE and ptype == 1 and pcount >= 2 and doff + 8 <= mend:
+                su, sv = struct.unpack_from("<2f", buf, doff)
+                if np.isfinite(su) and np.isfinite(sv):
+                    norm_uv = (float(su), float(sv))
+            elif nh == PARAM_OVERLAY_UV_SCALE and ptype == 1 and pcount >= 2 and doff + 8 <= mend:
+                su, sv = struct.unpack_from("<2f", buf, doff)
+                if np.isfinite(su) and np.isfinite(sv):
+                    over_uv = (float(su), float(sv))
+            elif nh == PARAM_NORMAL_MAP_SCALE and ptype == 1 and pcount >= 1 and doff + 4 <= mend:
+                v = struct.unpack_from("<f", buf, doff)[0]
+                if np.isfinite(v):
+                    norm_scale = float(v)
+            elif nh == PARAM_SPECULAR_POWER and ptype == 1 and pcount >= 1 and doff + 4 <= mend:
+                v = struct.unpack_from("<f", buf, doff)[0]
+                if np.isfinite(v):
+                    spec_pow = float(v)
+            elif nh == PARAM_SPECULAR_STRENGTH and ptype == 1 and pcount >= 1 and doff + 4 <= mend:
+                v = struct.unpack_from("<f", buf, doff)[0]
+                if np.isfinite(v):
+                    spec_str = float(v)
+
+        return WaterMaterialInfo(
+            style_inst=int(style_inst),
+            shader_hash=shader_hash,
+            diffuse_inst=diff_inst,
+            diffuse_grp=diff_grp,
+            normal_inst=norm_inst,
+            normal_grp=norm_grp,
+            overlay_inst=over_inst,
+            overlay_grp=over_grp,
+            diffuse_color=diff_col,
+            window_tint_color=win_tint,
+            diffuse_uv_scale=diff_uv,
+            normal_uv_scale=norm_uv,
+            overlay_uv_scale=over_uv,
+            normal_map_scale=norm_scale,
+            specular_power=spec_pow,
+            specular_strength=spec_str,
+        )
+    return None
+
+
 def parse_modl_material(buf: bytes, variant_hash: int = 0) -> Optional[MaterialInfo]:
     if not buf or len(buf) < 28:
         return None
@@ -376,9 +524,11 @@ def parse_ftpt_chunk(d: bytes) -> Tuple[Tuple[int, int, int], List[Tuple[int, in
         if tag != b"FTPT" or sz < 25:
             continue
         raw = d[pos:pos + sz]
+        ver = struct.unpack_from("<I", raw, 4)[0]
         tmpl_inst, tmpl_type, tmpl_grp = struct.unpack_from("<QII", raw, 8)
         n_areas = raw[24]
         p = 25
+        area_tail = 41 if ver >= 12 else 0
         areas: List[Tuple[int, int, int, List[Tuple[float, float]]]] = []
         for _ in range(n_areas):
             if p + 10 > len(raw):
@@ -389,6 +539,9 @@ def parse_ftpt_chunk(d: bytes) -> Tuple[Tuple[int, int, int], List[Tuple[int, in
                 break
             coords = struct.unpack_from(f"<{n_pts * 2}f", raw, p)
             p += n_pts * 8
+            if area_tail and p + area_tail > len(raw):
+                break
+            p += area_tail
             pts = [(float(coords[2 * i]), float(coords[2 * i + 1])) for i in range(n_pts)]
             areas.append((int(name_hash), int(priority), int(area_flags), pts))
         return (int(tmpl_inst), int(tmpl_type), int(tmpl_grp)), areas
@@ -526,10 +679,18 @@ def decode_modl_meshes(
     variant_hash: int = 0,
     include_colors: bool = False,
 ):
-    ch = rcol_parse_chunks(d)
+    try:
+        ch = rcol_parse_chunks(d)
+    except Exception as e:
+        print(f"[sims4] MODL/MLOD parse failed (chunks): {e}")
+        return []
     if not ch:
         return []
-    int_tgis, ext_tgis = _rcol_parse_refs(d)
+    try:
+        int_tgis, ext_tgis = _rcol_parse_refs(d)
+    except Exception as e:
+        print(f"[sims4] MODL/MLOD parse failed (refs): {e}")
+        return []
     tags = [c[2] for c in ch]
     if b"MLOD" not in tags:
         return []
@@ -537,6 +698,7 @@ def decode_modl_meshes(
     mp, ms = ch[mi][0], ch[mi][1]
     if ms < 12:
         return []
+    mlod_ver = struct.unpack_from("<I", d, mp + 4)[0]
     nmesh = struct.unpack_from("<I", d, mp + 8)[0]
     rs = mp + 0x0C
     out = []
@@ -556,6 +718,8 @@ def decode_modl_meshes(
             break
         w = struct.unpack_from(f"<{size // 4}I", d, rs + 4)
         rs = rend
+        if skip_dropshadow and mlod_ver > 0x204 and (w[5] & MLOD_FLAG_VISIBLE) == 0:
+            continue
         mat_idx = resolve_ref(w[1]) if w[1] else None
         if skip_dropshadow and _is_shadow_material(d, ch, tags, mat_idx, mi):
             continue
@@ -594,22 +758,29 @@ def decode_modl_meshes(
             continue
 
         uv_scales = mat_info.uv_scales if mat_info is not None else (DEFAULT_UV_SCALE, DEFAULT_UV_SCALE)
-        if include_colors:
-            verts, uvs, colors = _decode_vbuf_positions_and_uv(
-                d, vb[0], vb[1], voff, vcount, stride,
-                (ch[vrt][0], ch[vrt][1]) if vrt is not None else None,
-                uv_scales=uv_scales,
-                decode_colors=True,
-            )
-        else:
-            verts, uvs = _decode_vbuf_positions_and_uv(
-                d, vb[0], vb[1], voff, vcount, stride,
-                (ch[vrt][0], ch[vrt][1]) if vrt is not None else None,
-                uv_scales=uv_scales,
-            )
-            colors = None
-        tris = _decode_ibuf_tris(d, ib[0], ib[1], istart, tcount)
-        if verts is None or tris is None:
+        try:
+            if include_colors:
+                verts, uvs, colors = _decode_vbuf_positions_and_uv(
+                    d, vb[0], vb[1], voff, vcount, stride,
+                    (ch[vrt][0], ch[vrt][1]) if vrt is not None else None,
+                    uv_scales=uv_scales,
+                    decode_colors=True,
+                )
+            else:
+                verts, uvs = _decode_vbuf_positions_and_uv(
+                    d, vb[0], vb[1], voff, vcount, stride,
+                    (ch[vrt][0], ch[vrt][1]) if vrt is not None else None,
+                    uv_scales=uv_scales,
+                )
+                colors = None
+            tris = _decode_ibuf_tris(d, ib[0], ib[1], istart, tcount)
+        except Exception as e:
+            print(f"[sims4] MODL/MLOD sub-mesh decode skipped: {e}")
+            continue
+        if verts is None or tris is None or len(verts) == 0 or len(tris) == 0:
+            continue
+        if not np.isfinite(verts).all():
+            print("[sims4] MODL/MLOD sub-mesh skipped: non-finite vertex coordinates")
             continue
         if len(tris) and (tris.min() < 0 or tris.max() >= len(verts)):
             continue

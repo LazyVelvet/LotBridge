@@ -14,9 +14,10 @@ from .curved import (
     fan_triangulate_convex,
     poly_centroid,
     point_in_arc_lunes,
+    split_poly_by_convex,
     split_triangle_by_arc_sectors,
 )
-from .mesh_data import MeshData, expand_contour_with_arcs, point_in_poly
+from .mesh_data import MeshData, expand_contour_with_arcs, point_in_poly, poly_signed_area
 
 
 TERRAIN_PAINT_UV_SCALE = 0.5
@@ -332,6 +333,144 @@ def _is_stilt_block_l0(blk, catalogs=None) -> bool:
     return is_stilt_foundation(blk, catalogs=catalogs)
 
 
+def _dedupe_poly_2d(pts: List[Tuple[float, float]], eps: float = 1e-6) -> List[Tuple[float, float]]:
+    out: List[Tuple[float, float]] = []
+    for p in pts:
+        if not out or abs(p[0] - out[-1][0]) > eps or abs(p[1] - out[-1][1]) > eps:
+            out.append(p)
+    if len(out) >= 2 and abs(out[0][0] - out[-1][0]) <= eps and abs(out[0][1] - out[-1][1]) <= eps:
+        out.pop()
+    return out
+
+
+def _point_in_tri_2d(px: float, py: float, ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> bool:
+    c1 = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+    c2 = (cx - bx) * (py - by) - (cy - by) * (px - bx)
+    c3 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx)
+    return c1 >= -1e-9 and c2 >= -1e-9 and c3 >= -1e-9
+
+
+def _ear_clip_ccw(poly: List[Tuple[float, float]]) -> List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]]:
+    pts = _dedupe_poly_2d(poly)
+    if len(pts) < 3:
+        return []
+    if poly_signed_area(pts) < 0.0:
+        pts.reverse()
+    tris: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+    guard = len(pts) * len(pts) + 16
+    while len(pts) > 3 and guard > 0:
+        guard -= 1
+        n = len(pts)
+        clipped = False
+        for i in range(n):
+            a = pts[(i - 1) % n]
+            b = pts[i]
+            c = pts[(i + 1) % n]
+            cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            if cross <= 1e-9:
+                continue
+            inside = False
+            for j in range(n):
+                if j == (i - 1) % n or j == i or j == (i + 1) % n:
+                    continue
+                p = pts[j]
+                if _point_in_tri_2d(p[0], p[1], a[0], a[1], b[0], b[1], c[0], c[1]):
+                    inside = True
+                    break
+            if not inside:
+                tris.append((a, b, c))
+                del pts[i]
+                clipped = True
+                break
+        if not clipped:
+            break
+    if len(pts) == 3:
+        a, b, c = pts
+        if (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 1e-9:
+            tris.append((a, b, c))
+    return tris
+
+
+def _collect_object_terrain_cutouts(lot: LotModel) -> List[Tuple[Tuple[float, float, float, float], List[Tuple[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]], Tuple[float, float, float, float]]]]]:
+    catalogs = getattr(lot, "catalogs", None)
+    if catalogs is None or not hasattr(catalogs, "get_ftpt_terrain_cutouts"):
+        return []
+    result = []
+    for obj in getattr(lot, "objects", ()) or ():
+        if int(obj.level) != 0:
+            continue
+        od = catalogs.get_obj_def(obj.guid)
+        if od is None or not od.footprints:
+            continue
+        midx = int(obj.model_idx)
+        if midx < 0 or midx >= len(od.footprints):
+            midx = 0
+        fk = od.footprints[midx]
+        local_polys = catalogs.get_ftpt_terrain_cutouts(fk)
+        if not local_polys:
+            continue
+        qx, qy, qz, qw = obj.quat
+        xx, yy, zz = qx * qx, qy * qy, qz * qz
+        xy, xz, yz = qx * qy, qx * qz, qy * qz
+        wx_q, wy_q, wz_q = qw * qx, qw * qy, qw * qz
+        r00 = 1.0 - 2.0 * (yy + zz)
+        r02 = 2.0 * (xz + wy_q)
+        r20 = 2.0 * (xz - wy_q)
+        r22 = 1.0 - 2.0 * (xx + yy)
+        ox, _oy, oz = float(obj.pos[0]), float(obj.pos[1]), float(obj.pos[2])
+        sc = float(obj.scale) if obj.scale else 1.0
+        for lpoly in local_polys:
+            # X_bl = z_ts4, Y_bl = x_ts4 (det = +1)
+            wpoly = [
+                (oz + r20 * (lx * sc) + r22 * (lz * sc), ox + r00 * (lx * sc) + r02 * (lz * sc))
+                for lx, lz in lpoly
+            ]
+            tris = _ear_clip_ccw(wpoly)
+            if not tris:
+                continue
+            tri_entries = []
+            for t in tris:
+                tx0 = min(p[0] for p in t)
+                tx1 = max(p[0] for p in t)
+                ty0 = min(p[1] for p in t)
+                ty1 = max(p[1] for p in t)
+                tri_entries.append((t, (tx0, ty0, tx1, ty1)))
+            px0 = min(p[0] for p in wpoly)
+            px1 = max(p[0] for p in wpoly)
+            py0 = min(p[1] for p in wpoly)
+            py1 = max(p[1] for p in wpoly)
+            result.append(((px0, py0, px1, py1), tri_entries))
+    return result
+
+
+def _subtract_cutout_tris(
+    poly: List[Tuple[float, float]],
+    cut_tris: List[Tuple[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]], Tuple[float, float, float, float]]],
+) -> Tuple[List[List[Tuple[float, float]]], bool]:
+    pieces: List[List[Tuple[float, float]]] = [poly]
+    modified = False
+    for ctri, (cx0, cy0, cx1, cy1) in cut_tris:
+        if not pieces:
+            break
+        nxt: List[List[Tuple[float, float]]] = []
+        for pc in pieces:
+            px0 = min(p[0] for p in pc)
+            px1 = max(p[0] for p in pc)
+            py0 = min(p[1] for p in pc)
+            py1 = max(p[1] for p in pc)
+            if px1 <= cx0 + 1e-6 or px0 >= cx1 - 1e-6 or py1 <= cy0 + 1e-6 or py0 >= cy1 - 1e-6:
+                nxt.append(pc)
+                continue
+            inside, outside = split_poly_by_convex(pc, ctri)
+            if inside is not None:
+                modified = True
+                nxt.extend(outside)
+            else:
+                nxt.append(pc)
+        pieces = nxt
+    return pieces, modified
+
+
 def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
     md = MeshData(name="terrain_L0", level=0, category="terrain", smooth=True)
     hm = lot.heightmap
@@ -425,6 +564,7 @@ def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
                     return True
         return False
 
+    obj_cutouts_l0 = _collect_object_terrain_cutouts(lot)
     arc_sectors_l0 = collect_arc_sectors_for_level(lot, (-1, 0))
     arc_lunes_l0 = collect_arc_lunes_for_level(lot, (-1, 0)) if arc_sectors_l0 else ()
     solid_polys_l0 = []
@@ -485,6 +625,12 @@ def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
                 (sec, bb) for sec, bb in arc_sectors_l0
                 if (x0_c + 1.0) > bb[0] + 1e-6 and x0_c < bb[2] - 1e-6 and (y0_c + 1.0) > bb[1] + 1e-6 and y0_c < bb[3] - 1e-6
             ] if arc_sectors_l0 else ()
+            cell_obj_cuts = [
+                tri_e for bb, entries in obj_cutouts_l0
+                if (x0_c + 1.0) > bb[0] + 1e-6 and x0_c < bb[2] - 1e-6 and (y0_c + 1.0) > bb[1] + 1e-6 and y0_c < bb[3] - 1e-6
+                for tri_e in entries
+                if (x0_c + 1.0) > tri_e[1][0] + 1e-6 and x0_c < tri_e[1][2] - 1e-6 and (y0_c + 1.0) > tri_e[1][1] + 1e-6 and y0_c < tri_e[1][3] - 1e-6
+            ] if obj_cutouts_l0 else ()
 
             for q in range(4):
                 i0, i1, i2 = tris_q[q]
@@ -522,7 +668,13 @@ def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
                                 continue
                         if is_l1_cut and not under_stilt and not in_lune:
                             continue
-                        if len(pieces) == 1:
+                        sub_pieces = [poly]
+                        sub_mod = False
+                        if cell_obj_cuts:
+                            sub_pieces, sub_mod = _subtract_cutout_tris(poly, cell_obj_cuts)
+                            if not sub_pieces:
+                                continue
+                        if len(pieces) == 1 and not sub_mod:
                             md.faces.append((i0, i1, i2))
                             md.uvs.append([
                                 ((v0[0] * 4.0 + 0.5) * inv_hn, (v0[1] * 4.0 + 0.5) * inv_wn),
@@ -531,16 +683,17 @@ def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
                             ])
                             md.mat_keys.append(mat_t)
                         else:
-                            for t0, t1, t2 in fan_triangulate_convex(poly, ccw=True):
-                                pt0 = (t0[0], t0[1], _interp_z_on_tri(t0[0], t0[1], v0, v1, v2))
-                                pt1 = (t1[0], t1[1], _interp_z_on_tri(t1[0], t1[1], v0, v1, v2))
-                                pt2 = (t2[0], t2[1], _interp_z_on_tri(t2[0], t2[1], v0, v1, v2))
-                                uvs = [
-                                    ((pt0[0] * 4.0 + 0.5) * inv_hn, (pt0[1] * 4.0 + 0.5) * inv_wn),
-                                    ((pt1[0] * 4.0 + 0.5) * inv_hn, (pt1[1] * 4.0 + 0.5) * inv_wn),
-                                    ((pt2[0] * 4.0 + 0.5) * inv_hn, (pt2[1] * 4.0 + 0.5) * inv_wn),
-                                ]
-                                md.add_face((pt0, pt1, pt2), uvs, mat_t)
+                            for sp in sub_pieces:
+                                for t0, t1, t2 in fan_triangulate_convex(sp, ccw=True):
+                                    pt0 = (t0[0], t0[1], _interp_z_on_tri(t0[0], t0[1], v0, v1, v2))
+                                    pt1 = (t1[0], t1[1], _interp_z_on_tri(t1[0], t1[1], v0, v1, v2))
+                                    pt2 = (t2[0], t2[1], _interp_z_on_tri(t2[0], t2[1], v0, v1, v2))
+                                    uvs = [
+                                        ((pt0[0] * 4.0 + 0.5) * inv_hn, (pt0[1] * 4.0 + 0.5) * inv_wn),
+                                        ((pt1[0] * 4.0 + 0.5) * inv_hn, (pt1[1] * 4.0 + 0.5) * inv_wn),
+                                        ((pt2[0] * 4.0 + 0.5) * inv_hn, (pt2[1] * 4.0 + 0.5) * inv_wn),
+                                    ]
+                                    md.add_face((pt0, pt1, pt2), uvs, mat_t)
                     continue
 
                 if l3_sub is not None and int(l3_sub[gx, gz, q]) in e7fc_set:
@@ -556,6 +709,23 @@ def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
                         p1 = int(l1_sub[gx, gz, q])
                         if p1 > 0 and p1 not in e7fc_set:
                             continue
+                if cell_obj_cuts:
+                    v0, v1, v2 = verts[i0], verts[i1], verts[i2]
+                    tri2 = [(v0[0], v0[1]), (v1[0], v1[1]), (v2[0], v2[1])]
+                    rem_pieces, mod = _subtract_cutout_tris(tri2, cell_obj_cuts)
+                    if mod:
+                        for sp in rem_pieces:
+                            for t0, t1, t2 in fan_triangulate_convex(sp, ccw=True):
+                                pt0 = (t0[0], t0[1], _interp_z_on_tri(t0[0], t0[1], v0, v1, v2))
+                                pt1 = (t1[0], t1[1], _interp_z_on_tri(t1[0], t1[1], v0, v1, v2))
+                                pt2 = (t2[0], t2[1], _interp_z_on_tri(t2[0], t2[1], v0, v1, v2))
+                                uvs = [
+                                    ((pt0[0] * 4.0 + 0.5) * inv_hn, (pt0[1] * 4.0 + 0.5) * inv_wn),
+                                    ((pt1[0] * 4.0 + 0.5) * inv_hn, (pt1[1] * 4.0 + 0.5) * inv_wn),
+                                    ((pt2[0] * 4.0 + 0.5) * inv_hn, (pt2[1] * 4.0 + 0.5) * inv_wn),
+                                ]
+                                md.add_face((pt0, pt1, pt2), uvs, mat_t)
+                        continue
                 md.faces.append((i0, i1, i2))
                 md.uvs.append([
                     ((verts[i0][0] * 4.0 + 0.5) * inv_hn, (verts[i0][1] * 4.0 + 0.5) * inv_wn),
@@ -567,17 +737,53 @@ def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
 
 
 def build_ponds_mesh(lot: LotModel) -> MeshData:
+    from .mesh_data import s4_water_mat_key
+
     md = MeshData(name="ponds_L0", level=0, category="ponds")
     pq = lot.pond_cutout_q
     if pq is None:
         return md
 
-    W, H = lot.W, lot.H
     nz_gx, nz_gz, nz_q = np.nonzero(pq != -400)
     if len(nz_gx) == 0:
         return md
 
-    mat_water = ("pond_water",)
+    pond_style_by_q: Dict[Tuple[int, int, int], Tuple[int, int, int]] = {}
+    for pond in (getattr(lot, "ponds", None) or []):
+        skey = pond.get("style_key")
+        if not skey or skey[0] != 0xB4F762C9 or not skey[2]:
+            continue
+        for cell_u32, _mask in (pond.get("cells") or []):
+            cx = cell_u32 & 0xFF
+            cz = (cell_u32 >> 8) & 0xFF
+            qmask = (cell_u32 >> 16) & 0xFF
+            for qq in range(4):
+                if (qmask >> qq) & 1:
+                    pond_style_by_q[(cx, cz, qq)] = skey
+
+    catalogs = getattr(lot, "catalogs", None)
+    palette = getattr(lot, "floor_palette", {}) or {}
+    u16 = getattr(lot, "u16_grids", {}) or {}
+    l4_grid = u16.get("layer4")
+    l4_arr = l4_grid[0] if (l4_grid is not None and l4_grid.shape[0] >= 1) else None
+    water_cache: Dict[int, tuple] = {}
+
+    def _pond_mat_key(gx: int, gz: int, q: int) -> tuple:
+        if catalogs is None:
+            return ("pond_water",)
+        fkey = pond_style_by_q.get((gx, gz, q))
+        if fkey is None and l4_arr is not None:
+            pal_idx = int(l4_arr[gx, gz, q])
+            if pal_idx:
+                fkey = palette.get(pal_idx)
+        if not fkey or fkey[0] != 0xB4F762C9 or not fkey[2]:
+            return ("pond_water",)
+        inst = int(fkey[2])
+        if inst not in water_cache:
+            winfo = catalogs.get_water_cflr_material(inst)
+            water_cache[inst] = s4_water_mat_key(winfo, ("pond_water",))
+        return water_cache[inst]
+
     for gx, gz, q in zip(nz_gx.tolist(), nz_gz.tolist(), nz_q.tolist()):
         wq = int(pq[gx, gz, q])
         if wq == -400:
@@ -588,8 +794,8 @@ def build_ponds_mesh(lot: LotModel) -> MeshData:
         sw, se, ne, nw = (x_bl, y_bl), (x_bl + 1.0, y_bl), (x_bl + 1.0, y_bl + 1.0), (x_bl, y_bl + 1.0)
         tri2 = (nw, sw, c) if q == 0 else ((ne, nw, c) if q == 1 else ((se, ne, c) if q == 2 else (sw, se, c)))
         pts3 = [(p[0], p[1], water_z) for p in tri2]
-        uvs = [(p[0] * 0.25, p[1] * 0.25) for p in tri2]
-        md.add_face(pts3, uvs, mat_water)
+        uvs = [(p[0], p[1]) for p in tri2]
+        md.add_face(pts3, uvs, _pond_mat_key(gx, gz, q))
     return md
 
 

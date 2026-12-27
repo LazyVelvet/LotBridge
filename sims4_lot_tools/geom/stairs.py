@@ -5,7 +5,7 @@ from collections import defaultdict
 from typing import Dict, List, Optional, Set, Tuple
 
 from ..config import WALL_HALF_THICK
-from .mesh_data import MeshData, cwal_tag_for_height, s4_mat_key, wall_uv
+from .mesh_data import MeshData, cwal_edge_u_range, cwal_tag_for_height, s4_mat_key, wall_uv
 
 DIR_DX = (1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0, 1.0)
 DIR_DZ = (0.0, -1.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0)
@@ -13,6 +13,26 @@ DIR_DZ = (0.0, -1.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0)
 STEP_H = 0.25
 STEP_D = 0.25
 CAT_CRAL = 0x1C1CF1F7
+RAIL_WALL_EPS = 1.1920929e-7
+RAIL_WALL_TOL = 0.025
+
+
+def _railing_height(height_idx: int) -> float:
+    h = int(height_idx)
+    if h == 1:
+        return 1.0
+    if h == 2:
+        return 1.5
+    if h == 3:
+        return 2.0
+    if h == 4:
+        return 0.1
+    return 0.5
+
+
+def _wall_blocks_railing(wall_span: Tuple[float, float], rail_top_y: float) -> bool:
+    w_bot, w_top = wall_span
+    return (w_bot <= rail_top_y + RAIL_WALL_EPS) and (rail_top_y - RAIL_WALL_TOL <= w_top)
 
 
 def _dir_basis(d_idx: int) -> Tuple[float, float, float, float]:
@@ -543,6 +563,9 @@ def _build_railing_slot(
     has_rail_r: bool,
     has_rail_l: bool,
     top_rail_edges: Optional[Dict[int, Set[Tuple[Tuple[int, int], Tuple[int, int], int]]]] = None,
+    top_rail_nodes: Optional[Dict[int, Set[Tuple[int, int]]]] = None,
+    layer0_wall_edges: Optional[Dict[int, Dict[Tuple[Tuple[int, int], Tuple[int, int]], List[Tuple[float, float]]]]] = None,
+    layer0_wall_nodes: Optional[Dict[int, Dict[Tuple[int, int], List[Tuple[float, float]]]]] = None,
     is_slot3: bool = False,
 ):
     if rail_cat is None or (not has_rail_r and not has_rail_l):
@@ -557,14 +580,14 @@ def _build_railing_slot(
         u82 = tot - 1
 
     rv = int(rail_cat.mat_variant) & 0xFFFFFFFF
-    m_step1 = catalogs.get_modl_meshes(rail_cat.modls[0][2], variant_hash=rv) if rail_cat.modls[0][2] else []
-    m_step2 = catalogs.get_modl_meshes(rail_cat.modls[1][2], variant_hash=rv) if rail_cat.modls[1][2] else []
-    m_step4 = catalogs.get_modl_meshes(rail_cat.modls[2][2], variant_hash=rv) if rail_cat.modls[2][2] else []
-    m_post = catalogs.get_modl_meshes(rail_cat.modls[3][2], variant_hash=rv) if rail_cat.modls[3][2] else []
-    m_land = catalogs.get_modl_meshes(rail_cat.modls[4][2], variant_hash=rv) if rail_cat.modls[4][2] else []
-    m_newel = catalogs.get_modl_meshes(rail_cat.modls[5][2], variant_hash=rv) if rail_cat.modls[5][2] else m_post
-    m_mid2 = catalogs.get_modl_meshes(rail_cat.modls[6][2], variant_hash=rv) if rail_cat.modls[6][2] else []
-    m_mid4 = catalogs.get_modl_meshes(rail_cat.modls[7][2], variant_hash=rv) if rail_cat.modls[7][2] else []
+    m_step1 = catalogs.get_best_modl_meshes(rail_cat.modls[0], variant_hash=rv) if rail_cat.modls[0][2] else []
+    m_step2 = catalogs.get_best_modl_meshes(rail_cat.modls[1], variant_hash=rv) if rail_cat.modls[1][2] else []
+    m_step4 = catalogs.get_best_modl_meshes(rail_cat.modls[2], variant_hash=rv) if rail_cat.modls[2][2] else []
+    m_post = catalogs.get_best_modl_meshes(rail_cat.modls[3], variant_hash=rv) if rail_cat.modls[3][2] else []
+    m_land = catalogs.get_best_modl_meshes(rail_cat.modls[4], variant_hash=rv) if rail_cat.modls[4][2] else []
+    m_newel = catalogs.get_best_modl_meshes(rail_cat.modls[5], variant_hash=rv) if rail_cat.modls[5][2] else m_post
+    m_mid2 = catalogs.get_best_modl_meshes(rail_cat.modls[6], variant_hash=rv) if rail_cat.modls[6][2] else []
+    m_mid4 = catalogs.get_best_modl_meshes(rail_cat.modls[7], variant_hash=rv) if rail_cat.modls[7][2] else []
 
     posts_to_place: Dict[Tuple[int, int, int], Tuple[float, float, float, float, float, float, float, bool]] = {}
 
@@ -641,6 +664,14 @@ def _build_railing_slot(
                 is_newel=False,
             )
 
+    rail_h = _railing_height(getattr(rail_cat, "height_idx", 1))
+    bot_lvl = layout["bottom_lvl"]
+    bot_wall_edges = layer0_wall_edges.get(bot_lvl, {}) if layer0_wall_edges is not None else {}
+    bot_wall_nodes = layer0_wall_nodes.get(bot_lvl, {}) if layer0_wall_nodes is not None else {}
+    top_lvl = layout["top_lvl"]
+    top_nodes_set = top_rail_nodes.get(top_lvl, set()) if top_rail_nodes is not None else None
+    is_single_sided = (has_rail_r != has_rail_l)
+
     if m_land:
         for ld in layout["landings"]:
             if ld["is_top"]:
@@ -652,6 +683,23 @@ def _build_railing_slot(
                 if _railing_seg_range(layout, ld["seg_after"]) is None:
                     continue
 
+            cx, cz, ly = ld["cx"], ld["cz"], ld["y"]
+            fx, fz, rx, rz = ld["fx"], ld["fz"], ld["rx"], ld["rz"]
+            u0, u1 = ld["u0"], ld["u1"]
+            v0, v1 = ld["v0"], ld["v1"]
+
+            def _uv(u: float, v: float) -> Tuple[float, float]:
+                return (cx + fx * u + rx * v, cz + fz * u + rz * v)
+
+            if ld["is_top"] and not is_single_sided:
+                for back_pt in (_uv(u0, v0), _uv(u0, v1)):
+                    bx_ts4, bz_ts4 = back_pt
+                    if layout["width"] > 1 and not is_slot3 and top_nodes_set is not None:
+                        bnode = (int(round(bz_ts4)), int(round(bx_ts4)))
+                        if bnode not in top_nodes_set:
+                            continue
+                    _add_post(bx_ts4, ly, bz_ts4, fx, fz, rx, rz, is_newel=False)
+
             turn = ld["turn"]
             if ld["is_top"]:
                 sides = [1, 0, 1, 1]
@@ -662,7 +710,7 @@ def _build_railing_slot(
             else:
                 sides = [0, 1, 0, 1]
 
-            if has_rail_r != has_rail_l:
+            if is_single_sided:
                 if ld["is_top"]:
                     sides = [0, 0, 0, 0]
                 elif (has_rail_r and turn in (2, 4)) or (has_rail_l and turn in (6, 12)):
@@ -670,14 +718,6 @@ def _build_railing_slot(
 
             if not any(sides):
                 continue
-
-            cx, cz, ly = ld["cx"], ld["cz"], ld["y"]
-            fx, fz, rx, rz = ld["fx"], ld["fz"], ld["rx"], ld["rz"]
-            u0, u1 = ld["u0"], ld["u1"]
-            v0, v1 = ld["v0"], ld["v1"]
-
-            def _uv(u: float, v: float) -> Tuple[float, float]:
-                return (cx + fx * u + rx * v, cz + fz * u + rz * v)
 
             edge_defs = (
                 (_uv(u0, v0), _uv(u0, v1)),  # side 0: back (u = u0)
@@ -689,10 +729,21 @@ def _build_railing_slot(
             lvl_rail_edges = None
             rail_inst = int(getattr(rail_cat, "inst", 0))
             if ld["is_top"] and not is_slot3 and top_rail_edges is not None:
-                lvl_rail_edges = top_rail_edges.get(layout["top_lvl"], set())
+                lvl_rail_edges = top_rail_edges.get(top_lvl, set())
                 if not rail_inst:
                     slot_key = layout["st"].get("key_rail", (0, 0, 0))
                     rail_inst = int(slot_key[2])
+
+            rail_top_y = ly + rail_h
+
+            def _turn_post_blocked(px_ts4: float, pz_ts4: float) -> bool:
+                if ld["is_top"] or not bot_wall_nodes:
+                    return False
+                node = (int(round(pz_ts4)), int(round(px_ts4)))
+                for w_span in bot_wall_nodes.get(node, ()):
+                    if _wall_blocks_railing(w_span, rail_top_y):
+                        return True
+                return False
 
             for si, active in enumerate(sides):
                 if not active:
@@ -709,15 +760,24 @@ def _build_railing_slot(
                     t1 = float(k + 1) / float(n_units)
                     up0x, up0z = p0[0] + ex * t0, p0[1] + ez * t0
                     up1x, up1z = p0[0] + ex * t1, p0[1] + ez * t1
+                    ga = (int(round(up0z)), int(round(up0x)))
+                    gb = (int(round(up1z)), int(round(up1x)))
+                    ua, ub = (ga, gb) if ga <= gb else (gb, ga)
                     if lvl_rail_edges is not None:
-                        ga = (int(round(up0z)), int(round(up0x)))
-                        gb = (int(round(up1z)), int(round(up1x)))
-                        ua, ub = (ga, gb) if ga <= gb else (gb, ga)
                         if (ua, ub, rail_inst) not in lvl_rail_edges:
                             continue
+                    elif not ld["is_top"] and not is_slot3 and bot_wall_edges:
+                        blocked = any(
+                            _wall_blocks_railing(w_span, rail_top_y)
+                            for w_span in bot_wall_edges.get((ua, ub), ())
+                        )
+                        if blocked:
+                            continue
                     _append_modl_instance(rails_md, m_land, up1x, ly, up1z, efx, efz, erx, erz, 1.0, 1.0, 1.0, mat_key=("railings",))
-                    _add_post(up0x, ly, up0z, efx, efz, erx, erz, is_newel=False)
-                    _add_post(up1x, ly, up1z, efx, efz, erx, erz, is_newel=False)
+                    if not _turn_post_blocked(up0x, up0z):
+                        _add_post(up0x, ly, up0z, efx, efz, erx, erz, is_newel=False)
+                    if not _turn_post_blocked(up1x, up1z):
+                        _add_post(up1x, ly, up1z, efx, efz, erx, erz, is_newel=False)
 
     for px, py, pz, fx, fz, rx, rz, is_newel in posts_to_place.values():
         mesh_p = m_newel if (is_newel and m_newel) else m_post
@@ -919,30 +979,34 @@ def _build_stair_replace_walls(lot, level: int, layouts: List[dict], stairs_md: 
                 if max(szt0 - szb0, szt1 - szb1) <= 1e-3:
                     continue
 
-                u0 = trim_a + st0 * eff_ln
-                u1 = trim_a + st1 * eff_ln
+                u0_f, u1_f = cwal_edge_u_range(sx0, sy0, sx1, sy1)
+                u0_b, u1_b = cwal_edge_u_range(sx1, sy1, sx0, sy0)
                 p0 = (sx0, sy0, szb0)
                 p1 = (sx1, sy1, szb1)
                 p2 = (sx1, sy1, szt1)
                 p3 = (sx0, sy0, szt0)
-                uv0 = wall_uv(u0, szb0, bot_z, tag_h, su_w, sv_w)
-                uv1 = wall_uv(u1, szb1, bot_z, tag_h, su_w, sv_w)
-                uv2 = wall_uv(u1, szt1, bot_z, tag_h, su_w, sv_w)
-                uv3 = wall_uv(u0, szt0, bot_z, tag_h, su_w, sv_w)
+                uv0_f = wall_uv(u0_f, szb0, bot_z, tag_h, su_w, sv_w)
+                uv1_f = wall_uv(u1_f, szb1, bot_z, tag_h, su_w, sv_w)
+                uv2_f = wall_uv(u1_f, szt1, bot_z, tag_h, su_w, sv_w)
+                uv3_f = wall_uv(u0_f, szt0, bot_z, tag_h, su_w, sv_w)
+                uv0_b = wall_uv(u0_b, szb1, bot_z, tag_h, su_w, sv_w)
+                uv1_b = wall_uv(u1_b, szb0, bot_z, tag_h, su_w, sv_w)
+                uv2_b = wall_uv(u1_b, szt0, bot_z, tag_h, su_w, sv_w)
+                uv3_b = wall_uv(u0_b, szt1, bot_z, tag_h, su_w, sv_w)
 
                 h0_zero = (szt0 - szb0) <= 1e-4
                 h1_zero = (szt1 - szb1) <= 1e-4
                 if h0_zero and h1_zero:
                     continue
                 if h0_zero:
-                    stairs_md.add_face((p0, p1, p2), uv_pts=(uv0, uv1, uv2), mat_key=mk_w)
-                    stairs_md.add_face((p1, p0, p2), uv_pts=(uv1, uv0, uv2), mat_key=mk_w)
+                    stairs_md.add_face((p0, p1, p2), uv_pts=(uv0_f, uv1_f, uv2_f), mat_key=mk_w)
+                    stairs_md.add_face((p1, p0, p2), uv_pts=(uv0_b, uv1_b, uv3_b), mat_key=mk_w)
                 elif h1_zero:
-                    stairs_md.add_face((p0, p1, p3), uv_pts=(uv0, uv1, uv3), mat_key=mk_w)
-                    stairs_md.add_face((p1, p0, p3), uv_pts=(uv1, uv0, uv3), mat_key=mk_w)
+                    stairs_md.add_face((p0, p1, p3), uv_pts=(uv0_f, uv1_f, uv3_f), mat_key=mk_w)
+                    stairs_md.add_face((p1, p0, p3), uv_pts=(uv0_b, uv1_b, uv2_b), mat_key=mk_w)
                 else:
-                    stairs_md.add_face((p0, p1, p2, p3), uv_pts=(uv0, uv1, uv2, uv3), mat_key=mk_w)
-                    stairs_md.add_face((p1, p0, p3, p2), uv_pts=(uv1, uv0, uv3, uv2), mat_key=mk_w)
+                    stairs_md.add_face((p0, p1, p2, p3), uv_pts=(uv0_f, uv1_f, uv2_f, uv3_f), mat_key=mk_w)
+                    stairs_md.add_face((p1, p0, p3, p2), uv_pts=(uv0_b, uv1_b, uv2_b, uv3_b), mat_key=mk_w)
 
 
 # =============================================================================
@@ -954,6 +1018,9 @@ def _build_single_stair(
     stairs_md: MeshData,
     rails_md: MeshData,
     top_rail_edges: Optional[Dict[int, Set[Tuple[Tuple[int, int], Tuple[int, int], int]]]] = None,
+    top_rail_nodes: Optional[Dict[int, Set[Tuple[int, int]]]] = None,
+    layer0_wall_edges: Optional[Dict[int, Dict[Tuple[Tuple[int, int], Tuple[int, int]], List[Tuple[float, float]]]]] = None,
+    layer0_wall_nodes: Optional[Dict[int, Dict[Tuple[int, int], List[Tuple[float, float]]]]] = None,
 ):
     st = layout["st"]
     width = layout["width"]
@@ -967,9 +1034,9 @@ def _build_single_stair(
 
     cat = catalogs.get_stair(key_stair[2]) if (catalogs is not None and key_stair[2]) else None
     sv = int(cat.mat_variant) & 0xFFFFFFFF if cat else 0
-    step_meshes = catalogs.get_modl_meshes(cat.step_modl[2], variant_hash=sv, include_colors=True) if (cat and cat.step_modl[2]) else []
-    bot_meshes = catalogs.get_modl_meshes(cat.bot_modl[2], variant_hash=sv, include_colors=True) if (cat and cat.bot_modl[2]) else step_meshes
-    land_meshes = catalogs.get_modl_meshes(cat.land_modl[2], variant_hash=sv, include_colors=True) if (cat and cat.land_modl[2]) else []
+    step_meshes = catalogs.get_best_modl_meshes(cat.step_modl, variant_hash=sv, include_colors=True) if (cat and cat.step_modl[2]) else []
+    bot_meshes = catalogs.get_best_modl_meshes(cat.bot_modl, variant_hash=sv, include_colors=True) if (cat and cat.bot_modl[2]) else step_meshes
+    land_meshes = catalogs.get_best_modl_meshes(cat.land_modl, variant_hash=sv, include_colors=True) if (cat and cat.land_modl[2]) else []
     is_tiled = bool(cat.is_tiled) if cat else False
 
     side_l_meshes = []
@@ -977,9 +1044,9 @@ def _build_single_stair(
     if cat and cat.side_pairs:
         lk, rk = cat.side_pairs[0]
         if lk[2]:
-            side_l_meshes = catalogs.get_modl_meshes(lk[2], variant_hash=sv)
+            side_l_meshes = catalogs.get_best_modl_meshes(lk, variant_hash=sv)
         if rk[2]:
-            side_r_meshes = catalogs.get_modl_meshes(rk[2], variant_hash=sv)
+            side_r_meshes = catalogs.get_best_modl_meshes(rk, variant_hash=sv)
 
     turn_idx = 0
     for ld in layout["landings"]:
@@ -993,13 +1060,16 @@ def _build_single_stair(
         else:
             y_off = 0.002 if (turn_idx % 2 == 0) else 0.004
             turn_idx += 1
-            for sq_x, sq_z, _sq_d in ld["squares"]:
-                _place_landing_rect(
-                    stairs_md, land_meshes, is_tiled,
-                    sq_x, ld["y"] + y_off, sq_z,
-                    ld["fx"], ld["fz"], ld["rx"], ld["rz"],
-                    width, width, mat_key=("stairs",),
-                )
+            total_w = (2 * width) if ld["is_u"] else width
+            v_mid = 0.5 * (ld["v0"] + ld["v1"])
+            ex_out = ld["cx"] + ld["fx"] * w_f + ld["rx"] * v_mid
+            ez_out = ld["cz"] + ld["fz"] * w_f + ld["rz"] * v_mid
+            _place_landing_rect(
+                stairs_md, land_meshes, is_tiled,
+                ex_out, ld["y"] + y_off, ez_out,
+                -ld["fx"], -ld["fz"], -ld["rx"], -ld["rz"],
+                total_w, width, mat_key=("stairs",),
+            )
 
     for seg in segs:
         seg_i = seg["seg_i"]
@@ -1064,13 +1134,27 @@ def _build_single_stair(
         has_l = bool(flags16 & 0x1000)
         if rail_cat is not None and not has_r and not has_l:
             has_r = has_l = True
-        _build_railing_slot(layout, rail_cat, catalogs, rails_md, has_r, has_l, top_rail_edges=top_rail_edges, is_slot3=False)
+        _build_railing_slot(
+            layout, rail_cat, catalogs, rails_md, has_r, has_l,
+            top_rail_edges=top_rail_edges,
+            top_rail_nodes=top_rail_nodes,
+            layer0_wall_edges=layer0_wall_edges,
+            layer0_wall_nodes=layer0_wall_nodes,
+            is_slot3=False,
+        )
 
     if catalogs is not None and key_rail2[2]:
         rail_cat2 = catalogs.get_railing(key_rail2[2])
         has_r2 = bool(flags16 & 0x0080)
         has_l2 = bool(flags16 & 0x0100)
-        _build_railing_slot(layout, rail_cat2, catalogs, rails_md, has_r2, has_l2, top_rail_edges=top_rail_edges, is_slot3=True)
+        _build_railing_slot(
+            layout, rail_cat2, catalogs, rails_md, has_r2, has_l2,
+            top_rail_edges=top_rail_edges,
+            top_rail_nodes=top_rail_nodes,
+            layer0_wall_edges=layer0_wall_edges,
+            layer0_wall_nodes=layer0_wall_nodes,
+            is_slot3=True,
+        )
 
 
 def _build_single_ladder(ld: dict, catalogs, ladders_md: MeshData):
@@ -1094,10 +1178,10 @@ def _build_single_ladder(ld: dict, catalogs, ladders_md: MeshData):
         _append_box_ts4(ladders_md, cx, bot_y, cz, fx, fz, rx, rz, 0.26, 0.32, 0.0, top_y - bot_y + 1.0, 0.0, 0.12, ("ladders",))
         return
 
-    m_seg_a = catalogs.get_modl_meshes(lcat.modls[0][2], variant_hash=0) if lcat.modls[0][2] else []
-    m_seg_b = catalogs.get_modl_meshes(lcat.modls[1][2], variant_hash=0) if lcat.modls[1][2] else m_seg_a
-    m_top = catalogs.get_modl_meshes(lcat.modls[2][2], variant_hash=0) if lcat.modls[2][2] else []
-    m_frame = catalogs.get_modl_meshes(lcat.modls[3][2], variant_hash=0) if lcat.modls[3][2] else []
+    m_seg_a = catalogs.get_best_modl_meshes(lcat.modls[0], variant_hash=0) if lcat.modls[0][2] else []
+    m_seg_b = catalogs.get_best_modl_meshes(lcat.modls[1], variant_hash=0) if lcat.modls[1][2] else m_seg_a
+    m_top = catalogs.get_best_modl_meshes(lcat.modls[2], variant_hash=0) if lcat.modls[2][2] else []
+    m_frame = catalogs.get_best_modl_meshes(lcat.modls[3], variant_hash=0) if lcat.modls[3][2] else []
 
     if m_top:
         _append_modl_instance(ladders_md, m_top, cx, top_y, cz, fx, fz, rx, rz, 1.0, 1.0, 1.0, mat_key=("ladders",))
@@ -1112,8 +1196,14 @@ def _build_single_ladder(ld: dict, catalogs, ladders_md: MeshData):
         y_cur -= STEP_H
 
 
-def _collect_top_rail_edges(lot) -> Dict[int, Set[Tuple[Tuple[int, int], Tuple[int, int], int]]]:
+def _collect_top_rail_edges(
+    lot,
+) -> Tuple[
+    Dict[int, Set[Tuple[Tuple[int, int], Tuple[int, int], int]]],
+    Dict[int, Set[Tuple[int, int]]],
+]:
     by_lvl: Dict[int, Set[Tuple[Tuple[int, int], Tuple[int, int], int]]] = defaultdict(set)
+    nodes_by_lvl: Dict[int, Set[Tuple[int, int]]] = defaultdict(set)
     for w in getattr(lot, "fences", ()):
         if w.layer != 2 or int(w.style_type) != CAT_CRAL:
             continue
@@ -1124,12 +1214,96 @@ def _collect_top_rail_edges(lot) -> Dict[int, Set[Tuple[Tuple[int, int], Tuple[i
         sx, sy = dx // steps, dy // steps
         s_inst = int(w.style_inst)
         lvl_set = by_lvl[w.level]
+        lvl_nodes = nodes_by_lvl[w.level]
         for k in range(steps):
             pa = (w.a[0] + sx * k, w.a[1] + sy * k)
             pb = (w.a[0] + sx * (k + 1), w.a[1] + sy * (k + 1))
             ua, ub = (pa, pb) if pa <= pb else (pb, pa)
             lvl_set.add((ua, ub, s_inst))
-    return by_lvl
+            lvl_nodes.add(pa)
+            lvl_nodes.add(pb)
+    return by_lvl, nodes_by_lvl
+
+
+def _collect_layer0_walls(
+    lot,
+) -> Tuple[
+    Dict[int, Dict[Tuple[Tuple[int, int], Tuple[int, int]], List[Tuple[float, float]]]],
+    Dict[int, Dict[Tuple[int, int], List[Tuple[float, float]]]],
+]:
+    edges_by_lvl: Dict[int, Dict[Tuple[Tuple[int, int], Tuple[int, int]], List[Tuple[float, float]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    nodes_by_lvl: Dict[int, Dict[Tuple[int, int], List[Tuple[float, float]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    blocks_by_lvl: Dict[int, List[Tuple[float, float, float, float, float, list]]] = defaultdict(list)
+    for b in getattr(lot, "blocks", ()):
+        if b.kind != 0 or not b.contours:
+            continue
+        pts = b.contours[0].pts
+        if len(pts) < 3:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        blocks_by_lvl[b.level].append((min(xs), max(xs), min(ys), max(ys), float(b.floor_z), pts))
+
+    def _edge_wall_bot(level: int, pa: Tuple[int, int], pb: Tuple[int, int]) -> float:
+        lblks = blocks_by_lvl.get(level)
+        if not lblks:
+            return float(lot.level_z(level))
+        dx = float(pb[0] - pa[0])
+        dy = float(pb[1] - pa[1])
+        ln = math.hypot(dx, dy)
+        if ln < 1e-6:
+            return float(lot.level_z(level))
+        mx = (float(pa[0]) + float(pb[0])) * 0.5
+        my = (float(pa[1]) + float(pb[1])) * 0.5
+        nx, ny = -dy / ln * 0.25, dx / ln * 0.25
+        found_z: List[float] = []
+        for px, py in ((mx + nx, my + ny), (mx - nx, my - ny)):
+            best_fz = None
+            for x0, x1, y0, y1, fz, pts in lblks:
+                if px < x0 or px > x1 or py < y0 or py > y1:
+                    continue
+                inside = False
+                n = len(pts)
+                j = n - 1
+                for i in range(n):
+                    xi, yi = pts[i]
+                    xj, yj = pts[j]
+                    if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi + 1e-18) + xi):
+                        inside = not inside
+                    j = i
+                if inside and (best_fz is None or fz > best_fz):
+                    best_fz = fz
+            if best_fz is not None:
+                found_z.append(best_fz)
+        if found_z:
+            return min(found_z)
+        return float(lot.level_z(level))
+
+    for w in list(getattr(lot, "walls", ())) + list(getattr(lot, "partitions", ())):
+        if w.layer != 0:
+            continue
+        dx, dy = w.b[0] - w.a[0], w.b[1] - w.a[1]
+        steps = max(abs(dx), abs(dy))
+        if steps < 1 or not (dx == 0 or dy == 0 or abs(dx) == abs(dy)):
+            continue
+        sx, sy = dx // steps, dy // steps
+        w_h = float(w.height_m) if (w.height_m is not None and w.height_m > 0.0) else float(lot.wall_height(w.level))
+        lvl_edges = edges_by_lvl[w.level]
+        lvl_nodes = nodes_by_lvl[w.level]
+        for k in range(steps):
+            pa = (w.a[0] + sx * k, w.a[1] + sy * k)
+            pb = (w.a[0] + sx * (k + 1), w.a[1] + sy * (k + 1))
+            ua, ub = (pa, pb) if pa <= pb else (pb, pa)
+            w_bot = _edge_wall_bot(w.level, ua, ub)
+            span = (w_bot, w_bot + w_h)
+            lvl_edges[(ua, ub)].append(span)
+            lvl_nodes[pa].append(span)
+            lvl_nodes[pb].append(span)
+    return edges_by_lvl, nodes_by_lvl
 
 
 def build_stairs_and_ladders(lot, level: int) -> Tuple[MeshData, MeshData, MeshData]:
@@ -1139,7 +1313,8 @@ def build_stairs_and_ladders(lot, level: int) -> Tuple[MeshData, MeshData, MeshD
 
     catalogs = getattr(lot, "catalogs", None)
     level_layouts: List[dict] = []
-    top_rail_edges = _collect_top_rail_edges(lot)
+    top_rail_edges, top_rail_nodes = _collect_top_rail_edges(lot)
+    layer0_wall_edges, layer0_wall_nodes = _collect_layer0_walls(lot)
 
     for st in getattr(lot, "stairs", ()):
         if _stair_collection_level(lot, st) != level:
@@ -1148,7 +1323,13 @@ def build_stairs_and_ladders(lot, level: int) -> Tuple[MeshData, MeshData, MeshD
         if layout is None:
             continue
         level_layouts.append(layout)
-        _build_single_stair(layout, catalogs, stairs_md, rails_md, top_rail_edges=top_rail_edges)
+        _build_single_stair(
+            layout, catalogs, stairs_md, rails_md,
+            top_rail_edges=top_rail_edges,
+            top_rail_nodes=top_rail_nodes,
+            layer0_wall_edges=layer0_wall_edges,
+            layer0_wall_nodes=layer0_wall_nodes,
+        )
 
     if level_layouts:
         _build_stair_replace_walls(lot, level, level_layouts, stairs_md, catalogs=catalogs)

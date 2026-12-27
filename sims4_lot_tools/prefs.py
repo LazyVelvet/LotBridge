@@ -7,10 +7,18 @@ import bpy
 from .config import (
     DEFAULT_CACHE_DIR,
     DEFAULT_GAME_ROOT,
+    DEFAULT_MAX_CC_TEXTURE_SIZE,
+    DEFAULT_MODS_ROOT,
     DEFAULT_SCAN_WORKERS,
     DEFAULT_SKIP_DIRS,
+    DEFAULT_USE_MODS,
 )
-from .core.pkg_reader import cache_status_line
+from .core.pkg_reader import (
+    GAME_INDEX_FILENAME,
+    MODS_INDEX_FILENAME,
+    cache_status_line,
+    mods_cache_status_line,
+)
 
 ROOT = __package__
 
@@ -36,7 +44,11 @@ def cache_dir() -> str:
 
 
 def cache_path() -> str:
-    return os.path.join(cache_dir(), "sims4_pkg_index_v2.sqlite")
+    return os.path.join(cache_dir(), GAME_INDEX_FILENAME)
+
+
+def mods_cache_path() -> str:
+    return os.path.join(cache_dir(), MODS_INDEX_FILENAME)
 
 
 def dds_cache_dir() -> str:
@@ -45,10 +57,39 @@ def dds_cache_dir() -> str:
     return d
 
 
+def dds_mods_cache_dir() -> str:
+    d = os.path.join(cache_dir(), "dds_mods")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
 def game_root() -> str:
     p = get_prefs()
     raw = bpy.path.abspath(p.game_root) if (p and p.game_root) else ""
     return raw.strip()
+
+
+def use_mods() -> bool:
+    mr = mods_root()
+    return bool(mr and os.path.isdir(mr))
+
+
+def mods_root() -> str:
+    p = get_prefs()
+    raw = bpy.path.abspath(p.mods_root) if (p and getattr(p, "mods_root", "")) else ""
+    return raw.strip()
+
+
+def max_cc_texture_size() -> int:
+    p = get_prefs()
+    if not p:
+        return DEFAULT_MAX_CC_TEXTURE_SIZE
+    raw = getattr(p, "max_cc_texture_size", str(DEFAULT_MAX_CC_TEXTURE_SIZE))
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        v = DEFAULT_MAX_CC_TEXTURE_SIZE
+    return max(0, v)
 
 
 def skip_dirs():
@@ -85,15 +126,43 @@ class Sims4Prefs(bpy.types.AddonPreferences):
         default=DEFAULT_GAME_ROOT,
     )
     skip_dirs: bpy.props.StringProperty(
-        name="Skip Game Subfolders (optional, caution)",
-        description="Subfolder names inside the game folder to skip when scanning. Skipped content will not be imported.",
+        name="Skip Game Subfolders",
+        description="Optional subfolder names inside the game folder to skip when scanning (comma-separated). Does not affect Mods.",
         default=DEFAULT_SKIP_DIRS,
     )
     cache_dir: bpy.props.StringProperty(
         name="Cache Folder",
-        description="Where to store the package index database and cached textures (auto-detected in Blender user folder)",
+        description="Folder for both game and CC index databases and cached textures (dds/ and dds_mods/)",
         subtype='DIR_PATH',
         default=_default_cache_dir(),
+    )
+    show_advanced: bpy.props.BoolProperty(
+        name="Advanced",
+        description="Show optional cache folders and game subfolder exclusions",
+        default=False,
+    )
+    use_mods: bpy.props.BoolProperty(
+        name="Include Mods / CC",
+        description="Legacy flag (Mods are now enabled automatically when Mods Folder is set)",
+        default=DEFAULT_USE_MODS,
+    )
+    mods_root: bpy.props.StringProperty(
+        name="Mods Folder",
+        description="Optional path to The Sims 4 Mods folder (containing .package files and optional Resource.cfg). Leave empty to disable CC.",
+        subtype='DIR_PATH',
+        default=DEFAULT_MODS_ROOT,
+    )
+    max_cc_texture_size: bpy.props.EnumProperty(
+        name="Max CC Texture Size",
+        description="Lower it if Blender runs out of video memory",
+        items=[
+            ("512", "512 px (Low VRAM)", "Downscale CC textures larger than 512 px"),
+            ("1024", "1024 px (Balanced)", "Downscale CC textures larger than 1024 px"),
+            ("2048", "2048 px (High)", "Downscale CC textures larger than 2048 px"),
+            ("4096", "4096 px (Ultra)", "Downscale CC textures larger than 4096 px"),
+            ("0", "Original (No Limit)", "Keep original CC texture resolution without downscaling"),
+        ],
+        default=str(DEFAULT_MAX_CC_TEXTURE_SIZE) if str(DEFAULT_MAX_CC_TEXTURE_SIZE) in ("0", "512", "1024", "2048", "4096") else "1024",
     )
 
     def draw(self, context):
@@ -101,37 +170,75 @@ class Sims4Prefs(bpy.types.AddonPreferences):
 
         layout = self.layout
         busy = bool(_RUN.get("active"))
+        run_kind = _RUN.get("kind", "")
+        g_root = game_root()
+        has_game_dir = bool(g_root and os.path.isdir(g_root))
+        m_root = mods_root()
+        has_mods_dir = bool(m_root and os.path.isdir(m_root))
 
-        # Block 1: Game path and exclusions
+        # Section 1: Game
         box_game = layout.box()
-        box_game.label(text="The Sims 4 Game", icon='FILE_FOLDER')
-        col = box_game.column()
-        col.use_property_split = True
-        col.use_property_decorate = False
-        col.prop(self, "game_root")
-        col.prop(self, "skip_dirs")
+        box_game.label(text="Game", icon='FILE_FOLDER')
+        col_g = box_game.column(align=False)
+        col_g.use_property_split = True
+        col_g.use_property_decorate = False
+        col_g.prop(self, "game_root")
 
-        # Block 2: Cache and one-time scan
-        box_cache = layout.box()
-        box_cache.label(text="Game Resource Cache", icon='PACKAGE')
-        col2 = box_cache.column()
-        col2.use_property_split = True
-        col2.use_property_decorate = False
-        col2.prop(self, "cache_dir")
-
-        box_cache.separator(factor=0.5)
         db = cache_path()
         has_db = os.path.isfile(db)
-        box_cache.label(
-            text=cache_status_line(db),
-            icon='CHECKMARK' if has_db else 'ERROR',
+        if busy and run_kind == "scan":
+            draw_progress_bar(box_game, _RUN.get("frac", 0.0), _RUN.get("text", "Scanning game..."))
+        else:
+            box_game.label(
+                text=cache_status_line(db),
+                icon='CHECKMARK' if has_db else 'ERROR',
+            )
+
+        # Section 2: CC / Mods
+        box_cc = layout.box()
+        box_cc.label(text="CC", icon='MODIFIER')
+        col_c = box_cc.column(align=False)
+        col_c.use_property_split = True
+        col_c.use_property_decorate = False
+        col_c.prop(self, "mods_root")
+        sub_cc = col_c.row()
+        sub_cc.enabled = has_mods_dir
+        sub_cc.prop(self, "max_cc_texture_size")
+
+        if has_mods_dir:
+            mods_db = mods_cache_path()
+            has_mods_db = os.path.isfile(mods_db)
+            if busy and run_kind == "scan_mods":
+                draw_progress_bar(box_cc, _RUN.get("frac", 0.0), _RUN.get("text", "Scanning Mods..."))
+            else:
+                box_cc.label(
+                    text=mods_cache_status_line(mods_db),
+                    icon='CHECKMARK' if has_mods_db else 'ERROR',
+                )
+        else:
+            box_cc.label(text="CC off (no Mods folder)", icon='INFO')
+
+        # Collapsible Advanced section (above Scan button)
+        adv = layout.box()
+        adv.prop(
+            self,
+            "show_advanced",
+            icon='TRIA_DOWN' if self.show_advanced else 'TRIA_RIGHT',
+            emboss=False,
         )
+        if self.show_advanced:
+            col_a = adv.column(align=False)
+            col_a.use_property_split = True
+            col_a.use_property_decorate = False
+            col_a.prop(self, "skip_dirs")
+            col_a.prop(self, "cache_dir")
 
-        if busy and _RUN.get("kind") == "scan":
-            draw_progress_bar(box_cache, _RUN.get("frac", 0.0), _RUN.get("text", "Scanning..."))
-
-        row_btn = box_cache.row()
-        row_btn.scale_y = 1.25
-        row_btn.enabled = not busy
-        btn_label = "Rescan Game" if has_db else "Scan Game"
+        # Bottom action button: Scan Game & CC / Scan Game (disabled if Game Folder is missing)
+        row_btn = layout.row()
+        row_btn.scale_y = 1.3
+        row_btn.enabled = (not busy) and has_game_dir
+        btn_label = "Scan Game & CC" if has_mods_dir else "Scan Game"
         row_btn.operator("sims4.scan_game", text=btn_label, icon='FILE_REFRESH')
+        hint = layout.row()
+        hint.alignment = 'CENTER'
+        hint.label(text="Rescan after adding CC or game updates")

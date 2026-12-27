@@ -8,7 +8,22 @@ import numpy as np
 
 from ..config import ROOF_SLAB_THICK, ROOF_STYLE_FALLBACK, WALL_HALF_THICK
 from ..coords import ts4_to_bl
-from .mesh_data import MeshData, cwal_tag_for_height, s4_mat_key, wall_uv
+from .boxes import _quarter_centroid, _quarter_tri
+from .mesh_data import MeshData, cwal_edge_u_range, cwal_tag_for_height, s4_mat_key, wall_uv
+
+
+_TRIM_FLT_NEG_MAX = -3.40282347e+38
+_TRIM_ROOM_Y_OFFS = (-0.25, 0.25)
+_TRIM_HEIGHT_EPS = -0.01
+_TRIM_LEVEL_HEIGHT_BIAS = 0.075
+_TRIM_CELL_INT_EPS = 1.5258789e-05
+_TRIM_QUARTER_EPS = 0.001
+_TRIM_BASE_BAND_HI = 0.15
+_TRIM_BASE_BAND_LO = 0.01
+_TRIM_SAMPLE_TS = (0.0, 0.25, 0.5, 0.75, 1.0)
+_TRIM_NEIGHBORS_8 = (
+    (1, 0), (1, -1), (0, -1), (-1, -1), (-1, 0), (-1, 1), (0, 1), (1, 1),
+)
 
 
 # =============================================================================
@@ -1222,23 +1237,336 @@ def _clip_segment_by_others_3d(
     return out
 
 
+def _point_in_tri_closed_2d(
+    px: float,
+    pz: float,
+    p0: Tuple[float, float],
+    p1: Tuple[float, float],
+    p2: Tuple[float, float],
+    eps: float = 1e-5,
+) -> bool:
+    d1 = (px - p1[0]) * (p0[1] - p1[1]) - (p0[0] - p1[0]) * (pz - p1[1])
+    d2 = (px - p2[0]) * (p1[1] - p2[1]) - (p1[0] - p2[0]) * (pz - p2[1])
+    d3 = (px - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (pz - p0[1])
+    has_neg = (d1 < -eps) or (d2 < -eps) or (d3 < -eps)
+    has_pos = (d1 > eps) or (d2 > eps) or (d3 > eps)
+    return not (has_neg and has_pos)
+
+
+def _index_closed_rooms_by_level(rooms: List[ClosedRoom2D]) -> Dict[int, List[ClosedRoom2D]]:
+    by_lvl: Dict[int, List[ClosedRoom2D]] = {}
+    for rm in rooms:
+        by_lvl.setdefault(rm.level, []).append(rm)
+    return by_lvl
+
+
+def _collect_all_blocks_by_level(lot) -> Dict[int, List[ClosedRoom2D]]:
+    by_lvl: Dict[int, List[ClosedRoom2D]] = {}
+    if lot is None:
+        return by_lvl
+    for b in lot.blocks:
+        if b.kind != 0 or not b.contours:
+            continue
+        c0 = b.contours[0]
+        if len(c0.pts) < 3:
+            continue
+        poly = [(float(p[1]), float(p[0])) for p in c0.pts]
+        if _poly_area_2d(poly) < 0.0:
+            poly.reverse()
+        xs = [p[0] for p in poly]
+        zs = [p[1] for p in poly]
+        floor_y = float(b.floor_z)
+        ceil_y = float(b.base_z) + float(lot.wall_height(b.level))
+        by_lvl.setdefault(b.level, []).append(ClosedRoom2D(
+            block_id=b.id, level=b.level, floor_y=floor_y, ceil_y=ceil_y,
+            poly=poly, xmin=min(xs), xmax=max(xs), zmin=min(zs), zmax=max(zs),
+        ))
+    return by_lvl
+
+
+def _has_closed_room_quarters(
+    gx: float,
+    gz: float,
+    lvl: int,
+    rooms_by_lvl: Dict[int, List[ClosedRoom2D]],
+) -> bool:
+    lvl_rooms = rooms_by_lvl.get(lvl)
+    if not lvl_rooms:
+        return False
+    ix_r = int(round(gx))
+    iz_r = int(round(gz))
+    xs = (ix_r - 1, ix_r) if abs(gx - ix_r) < _TRIM_QUARTER_EPS else (int(math.floor(gx)),)
+    zs = (iz_r - 1, iz_r) if abs(gz - iz_r) < _TRIM_QUARTER_EPS else (int(math.floor(gz)),)
+    for cx in xs:
+        for cz in zs:
+            fx, fz = float(cx), float(cz)
+            for q in range(4):
+                p0, p1, p2 = _quarter_tri(fx, fz, q)
+                if not _point_in_tri_closed_2d(gx, gz, p0, p1, p2, eps=_TRIM_QUARTER_EPS):
+                    continue
+                qcx, qcz = _quarter_centroid(fx, fz, q)
+                for rm in lvl_rooms:
+                    if rm.xmin <= qcx <= rm.xmax and rm.zmin <= qcz <= rm.zmax:
+                        if _point_in_poly_2d(qcx, qcz, rm.poly):
+                            return True
+    return False
+
+
+def _level_bounds(lot) -> List[Tuple[float, int]]:
+    lvls = set(range(-2, 5))
+    if lot is not None:
+        lvls.update(lot.wall_heights.keys())
+        for b in lot.blocks:
+            lvls.add(b.level)
+        for r in lot.roofs:
+            pt_min = r.get("geom", {}).get("pt_min")
+            if pt_min:
+                lvls.add(int(pt_min[2]))
+    min_l = min(lvls) - 1
+    max_l = max(lvls) + 1
+    bounds = [(float(lot.level_z(k)), k) for k in range(min_l, max_l + 1)]
+    bounds.sort(key=lambda t: t[0])
+    return bounds
+
+
+def _level_at_height(y: float, lvl_bounds: List[Tuple[float, int]]) -> int:
+    y_q = y + _TRIM_LEVEL_HEIGHT_BIAS
+    chosen = lvl_bounds[0][1]
+    for lz, k in lvl_bounds:
+        if lz <= y_q:
+            chosen = k
+        else:
+            break
+    return chosen
+
+
+def _block_max_floor_at_cell(
+    cx: int,
+    cz: int,
+    lvl: int,
+    blocks_by_lvl: Dict[int, List[ClosedRoom2D]],
+) -> Optional[float]:
+    lvl_blocks = blocks_by_lvl.get(lvl)
+    if not lvl_blocks:
+        return None
+    best: Optional[float] = None
+    fx, fz = float(cx), float(cz)
+    for tx in (cx - 1, cx):
+        for tz in (cz - 1, cz):
+            ftx, ftz = float(tx), float(tz)
+            for q in range(4):
+                p0, p1, p2 = _quarter_tri(ftx, ftz, q)
+                if not _point_in_tri_closed_2d(fx, fz, p0, p1, p2, eps=_TRIM_QUARTER_EPS):
+                    continue
+                qcx, qcz = _quarter_centroid(ftx, ftz, q)
+                for blk in lvl_blocks:
+                    if blk.xmin <= qcx <= blk.xmax and blk.zmin <= qcz <= blk.zmax:
+                        if _point_in_poly_2d(qcx, qcz, blk.poly):
+                            if best is None or blk.floor_y > best:
+                                best = blk.floor_y
+    return best
+
+
+def _floor_height_at_level(
+    lot,
+    gx: float,
+    gz: float,
+    lvl: int,
+    blocks_by_lvl: Dict[int, List[ClosedRoom2D]],
+) -> float:
+    max_x = int(lot.H) if lot is not None else 0
+    max_z = int(lot.W) if lot is not None else 0
+    if lot is not None:
+        if gx < 0.0 or gx > float(max_x) or gz < 0.0 or gz > float(max_z):
+            return _TRIM_FLT_NEG_MAX
+        if lvl < int(lot.min_level) or lvl > int(lot.max_level):
+            return _TRIM_FLT_NEG_MAX
+
+    rx = int(round(gx))
+    rz = int(round(gz))
+    if abs(float(rx) - gx) <= _TRIM_CELL_INT_EPS:
+        x0 = x1 = rx
+    else:
+        x0 = int(math.floor(gx))
+        x1 = x0 + 1
+    if abs(float(rz) - gz) <= _TRIM_CELL_INT_EPS:
+        z0 = z1 = rz
+    else:
+        z0 = int(math.floor(gz))
+        z1 = z0 + 1
+
+    lvl_h = float(lot.wall_height(lvl - 1)) if (lot is not None and lvl >= 1) else 0.0
+
+    best = _TRIM_FLT_NEG_MAX
+    for cx in range(x0, x1 + 1):
+        for cz in range(z0, z1 + 1):
+            if lot is not None and (cx < 0 or cx > max_x or cz < 0 or cz > max_z):
+                h = 0.0
+            else:
+                hv = _block_max_floor_at_cell(cx, cz, lvl, blocks_by_lvl)
+                if hv is not None:
+                    h = hv
+                elif lvl < 1:
+                    h = float(lot.terrain_z_at_bl(float(cx), float(cz))) if lot is not None else 0.0
+                else:
+                    hv_below = _block_max_floor_at_cell(cx, cz, lvl - 1, blocks_by_lvl)
+                    if hv_below is not None:
+                        h = lvl_h + hv_below
+                    else:
+                        nb_best = _TRIM_FLT_NEG_MAX
+                        for dx, dz in _TRIM_NEIGHBORS_8:
+                            nx, nz = cx + dx, cz + dz
+                            nv = _block_max_floor_at_cell(nx, nz, lvl, blocks_by_lvl)
+                            if nv is not None:
+                                if nv >= nb_best:
+                                    nb_best = nv
+                            else:
+                                nv_below = _block_max_floor_at_cell(nx, nz, lvl - 1, blocks_by_lvl)
+                                if nv_below is not None:
+                                    cand = lvl_h + nv_below
+                                    if cand > nb_best:
+                                        nb_best = cand
+                        h = 0.0 if nb_best == _TRIM_FLT_NEG_MAX else nb_best
+            if h >= best:
+                best = h
+    return best if best != _TRIM_FLT_NEG_MAX else 0.0
+
+
 def _roof_trim_edge_flag(
     roof: PreparedRoof,
     others: List[PreparedRoof],
     pA: Tuple[float, float, float],
     pB: Tuple[float, float, float],
+    lot=None,
+    rooms_by_lvl: Optional[Dict[int, List[ClosedRoom2D]]] = None,
+    blocks_by_lvl: Optional[Dict[int, List[ClosedRoom2D]]] = None,
+    lvl_bounds: Optional[List[Tuple[float, int]]] = None,
 ) -> Tuple[int, float]:
     y_mid = 0.5 * (pA[1] + pB[1]) + ROOF_SLAB_THICK * 0.5
     if _edge_hidden_by_others_or_rooms(roof, others, [], (pA[0], pA[2]), (pB[0], pB[2]), y_mid):
-        return 1, -3.40282347e+38
+        return 1, _TRIM_FLT_NEG_MAX
     flag = 0
     if roof.trim_cat is not None and (roof.trim_cat.flags & 4) != 0:
         if (not roof.is_continuous_trim_point(pA[0], pA[2])) and (not roof.is_continuous_trim_point(pB[0], pB[2])):
             flag = 2
-    return flag, -3.40282347e+38
+
+    if not rooms_by_lvl or lot is None or not lvl_bounds:
+        return flag, _TRIM_FLT_NEG_MAX
+
+    pts = (pA, pB)
+    y_end = []
+    lvls = [[0, 0], [0, 0]]  # lvls[j][i]: j=0 (-0.25), j=1 (+0.25); i=0 (pA), i=1 (pB)
+    for i in range(2):
+        px, py, pz = pts[i]
+        hv = roof.height_at(px, pz, _TRIM_HEIGHT_EPS)
+        yi = hv if hv is not None else py
+        y_end.append(yi)
+        for j, off in enumerate(_TRIM_ROOM_Y_OFFS):
+            lvls[j][i] = _level_at_height(yi + off, lvl_bounds)
+
+    same0 = lvls[0][0] == lvls[1][0]
+    same1 = lvls[0][1] == lvls[1][1]
+    all_same = same0 and same1 and (lvls[0][0] == lvls[0][1])
+
+    def _sample_lvls_at(tx: float, tz: float) -> Tuple[int, int]:
+        hv = roof.height_at(tx, tz, _TRIM_HEIGHT_EPS)
+        if hv is None:
+            hv = 0.5 * (y_end[0] + y_end[1])
+        return (
+            _level_at_height(hv + _TRIM_ROOM_Y_OFFS[0], lvl_bounds),
+            _level_at_height(hv + _TRIM_ROOM_Y_OFFS[1], lvl_bounds),
+        )
+
+    if all_same:
+        lvl_e = lvls[0][0]
+        h0 = _has_closed_room_quarters(pA[0], pA[2], lvl_e, rooms_by_lvl)
+        h1 = _has_closed_room_quarters(pB[0], pB[2], lvl_e, rooms_by_lvl)
+        mx = 0.5 * (pA[0] + pB[0])
+        mz = 0.5 * (pA[2] + pB[2])
+        ml0, ml1 = _sample_lvls_at(mx, mz)
+        if ml0 == ml1:
+            hm = _has_closed_room_quarters(mx, mz, ml0, rooms_by_lvl)
+            if (not h0 or not h1) and not hm:
+                if h0 == h1:
+                    return flag, _TRIM_FLT_NEG_MAX
+                p25x = pA[0] * 0.75 + pB[0] * 0.25
+                p25z = pA[2] * 0.75 + pB[2] * 0.25
+                l25_0, l25_1 = _sample_lvls_at(p25x, p25z)
+                if l25_0 == l25_1:
+                    h25 = _has_closed_room_quarters(p25x, p25z, l25_0, rooms_by_lvl)
+                    p75x = pA[0] * 0.25 + pB[0] * 0.75
+                    p75z = pA[2] * 0.25 + pB[2] * 0.75
+                    l75_0, l75_1 = _sample_lvls_at(p75x, p75z)
+                    if l75_0 == l75_1:
+                        h75 = _has_closed_room_quarters(p75x, p75z, l75_0, rooms_by_lvl)
+                        if (not h25) and (not h75):
+                            return flag, _TRIM_FLT_NEG_MAX
+        return 1, _TRIM_FLT_NEG_MAX
+
+    hits = [[False, False], [False, False]]
+    hit_cnt = 0
+    for i in range(2):
+        px, _, pz = pts[i]
+        for j in range(2):
+            hit = _has_closed_room_quarters(px, pz, lvls[j][i], rooms_by_lvl)
+            hits[j][i] = hit
+            if hit:
+                hit_cnt += 1
+
+    if hit_cnt == 4:
+        return 1, _TRIM_FLT_NEG_MAX
+    if hit_cnt == 0:
+        return flag, _TRIM_FLT_NEG_MAX
+
+    for i in range(2):
+        if hits[0][i] and not hits[1][i]:
+            yt = y_end[i] + 0.25
+            if roof.base_z - _TRIM_BASE_BAND_LO < yt < roof.base_z + _TRIM_BASE_BAND_HI:
+                return 1, _TRIM_FLT_NEG_MAX
+
+    lower_only = (hits[0][0] and not hits[1][0]) or (hits[0][1] and not hits[1][1])
+    upper_only = (hits[1][0] and not hits[0][0]) or (hits[1][1] and not hits[0][1])
+    cut_from_top = upper_only and not lower_only
+    flag |= 0x18 if cut_from_top else 0x08
+
+    side_idx = 1 if cut_from_top else 0
+    cut_found = False
+    cut_y = 0.0
+    for t in _TRIM_SAMPLE_TS:
+        sx = pA[0] * (1.0 - t) + pB[0] * t
+        sz = pA[2] * (1.0 - t) + pB[2] * t
+        s_lvls = _sample_lvls_at(sx, sz)
+        s_lvl = s_lvls[side_idx]
+        if _has_closed_room_quarters(sx, sz, s_lvl, rooms_by_lvl):
+            hy = _floor_height_at_level(
+                lot, sx, sz, s_lvl,
+                blocks_by_lvl if blocks_by_lvl is not None else rooms_by_lvl,
+            )
+            if not cut_found:
+                cut_found = True
+                cut_y = hy
+            elif cut_from_top:
+                if hy < cut_y:
+                    cut_y = hy
+            else:
+                if hy > cut_y:
+                    cut_y = hy
+
+    if cut_found:
+        return flag, cut_y
+    return 1, _TRIM_FLT_NEG_MAX
 
 
-def _build_roof_trim_and_rim(roof: PreparedRoof, others: List[PreparedRoof], rooms: List[ClosedRoom2D], trim_md: MeshData):
+def _build_roof_trim_and_rim(
+    roof: PreparedRoof,
+    others: List[PreparedRoof],
+    rooms: List[ClosedRoom2D],
+    trim_md: MeshData,
+    lot=None,
+    rooms_by_lvl: Optional[Dict[int, List[ClosedRoom2D]]] = None,
+    blocks_by_lvl: Optional[Dict[int, List[ClosedRoom2D]]] = None,
+    lvl_bounds: Optional[List[Tuple[float, int]]] = None,
+):
     ring = _outer_contour_ring_3d(roof)
     n_ring = len(ring)
     if n_ring < 3:
@@ -1266,8 +1594,15 @@ def _build_roof_trim_and_rim(roof: PreparedRoof, others: List[PreparedRoof], roo
         pB = ring[(i + 1) % n_ring]
         if math.hypot(pB[0] - pA[0], pB[2] - pA[2]) < 1e-5:
             continue
-        flag, cut_y = _roof_trim_edge_flag(roof, others, pA, pB)
+        flag, cut_y = _roof_trim_edge_flag(
+            roof, others, pA, pB,
+            lot=lot, rooms_by_lvl=rooms_by_lvl, blocks_by_lvl=blocks_by_lvl, lvl_bounds=lvl_bounds,
+        )
         if flag & 1:
+            continue
+        if (flag & 0x18) == 0x18 and min(pA[1], pB[1]) >= cut_y - 0.01:
+            continue
+        if (flag & 0x18) == 0x08 and max(pA[1], pB[1]) + ROOF_SLAB_THICK <= cut_y + 0.01:
             continue
         for s0, s1 in _clip_segment_by_others_3d(roof, pA, pB, others):
             for c0, c1 in _clip_segment_by_rooms_3d(s0, s1, rooms):
@@ -1639,10 +1974,19 @@ def _build_gable_walls_for_level(
             wall_md.add_face(clean, uv_pts=uvs_g, mat_key=f_mat)
 
         mk_g, su_g, sv_g, tag_h_g = _gable_mat(rec.get("gable_inst", 0), max(ys_top) - base_z)
+        u_a_g = ax * ux + ay * uy
+        u_b_g = bx * ux + by * uy
+        u_span_g = (u_b_g - u_a_g) if abs(u_b_g - u_a_g) > 1e-6 else 1.0
+        u_l_at_b_g, u_l_at_a_g = cwal_edge_u_range(bx, by, ax, ay)
+        u_r_at_a_g, u_r_at_b_g = cwal_edge_u_range(ax, ay, bx, by)
 
-        def _gable_pt_uv(pt: Tuple[float, float, float]) -> Tuple[float, float]:
-            u_loc = pt[0] * ux + pt[1] * uy
-            return wall_uv(u_loc, pt[2], base_z, tag_h_g, su_g, sv_g)
+        def _gable_pt_uv_l(pt: Tuple[float, float, float]) -> Tuple[float, float]:
+            t = ((pt[0] * ux + pt[1] * uy) - u_a_g) / u_span_g
+            return wall_uv(u_l_at_a_g + t * (u_l_at_b_g - u_l_at_a_g), pt[2], base_z, tag_h_g, su_g, sv_g)
+
+        def _gable_pt_uv_r(pt: Tuple[float, float, float]) -> Tuple[float, float]:
+            t = ((pt[0] * ux + pt[1] * uy) - u_a_g) / u_span_g
+            return wall_uv(u_r_at_a_g + t * (u_r_at_b_g - u_r_at_a_g), pt[2], base_z, tag_h_g, su_g, sv_g)
 
         if in_room:
             clipped_center = _cut_poly_by_rooms(center_poly, rooms, roof_max_y)
@@ -1651,8 +1995,8 @@ def _build_gable_walls_for_level(
             for pc in clipped_center:
                 pc_l = [ts4_to_bl(p[0] + ny_l * half_t, p[1], p[2] + nx_l * half_t) for p in pc]
                 pc_r = [ts4_to_bl(p[0] - ny_l * half_t, p[1], p[2] - nx_l * half_t) for p in reversed(pc)]
-                _emit_gable_face(pc_l, mk_g, _gable_pt_uv)
-                _emit_gable_face(pc_r, mk_g, _gable_pt_uv)
+                _emit_gable_face(pc_l, mk_g, _gable_pt_uv_l)
+                _emit_gable_face(pc_r, mk_g, _gable_pt_uv_r)
             continue
 
         cap_a_flag = (not others_a) and (ys_top[0] > base_z + 0.01)
@@ -1665,6 +2009,12 @@ def _build_gable_walls_for_level(
                 is_curved_chord=False,
             )
             if holes_uv:
+                sp_holes_g = math.hypot(
+                    (p_bl[0] + p_br[0] - p_al[0] - p_ar[0]) * 0.5,
+                    (p_bl[1] + p_br[1] - p_al[1] - p_ar[1]) * 0.5,
+                )
+                if sp_holes_g <= 1e-6:
+                    sp_holes_g = u_span_g
                 applied = build_wall_panel_with_cutouts(
                     wall_md,
                     p_al, p_ar, p_bl, p_br,
@@ -1677,9 +2027,13 @@ def _build_gable_walls_for_level(
                     draw_bot=False,
                     mat_left=mk_g,
                     mat_right=mk_g,
-                    uv_left_fn=lambda u, z, bz=base_z, th=tag_h_g, su=su_g, sv=sv_g: wall_uv(u, z, bz, th, su, sv),
-                    uv_right_fn=lambda u, z, bz=base_z, th=tag_h_g, su=su_g, sv=sv_g: wall_uv(u, z, bz, th, su, sv),
-                    u_world_offset=(ax * ux + ay * uy),
+                    uv_left_fn=lambda u, z, bz=base_z, th=tag_h_g, su=su_g, sv=sv_g, ua=u_a_g, sp=sp_holes_g, u0=u_l_at_a_g, u1=u_l_at_b_g: wall_uv(
+                        u0 + ((u - ua) / sp) * (u1 - u0), z, bz, th, su, sv
+                    ),
+                    uv_right_fn=lambda u, z, bz=base_z, th=tag_h_g, su=su_g, sv=sv_g, ua=u_a_g, sp=sp_holes_g, u0=u_r_at_a_g, u1=u_r_at_b_g: wall_uv(
+                        u0 + ((u - ua) / sp) * (u1 - u0), z, bz, th, su, sv
+                    ),
+                    u_world_offset=u_a_g,
                 )
                 if applied > 0:
                     continue
@@ -1699,11 +2053,11 @@ def _build_gable_walls_for_level(
 
         _emit_gable_face(
             [(p_bl[0], p_bl[1], base_z), (p_al[0], p_al[1], base_z)] + l_tops,
-            mk_g, _gable_pt_uv,
+            mk_g, _gable_pt_uv_l,
         )
         _emit_gable_face(
             [(p_ar[0], p_ar[1], base_z), (p_br[0], p_br[1], base_z)] + list(reversed(r_tops)),
-            mk_g, _gable_pt_uv,
+            mk_g, _gable_pt_uv_r,
         )
         if cap_a_flag:
             _emit_gable_face(
@@ -2011,6 +2365,9 @@ def build_roofs(lot, cut_openings: bool = True) -> Dict[int, Tuple[MeshData, Mes
         return {}
 
     rooms = _collect_closed_rooms(lot)
+    rooms_by_lvl = _index_closed_rooms_by_level(rooms)
+    blocks_by_lvl = _collect_all_blocks_by_level(lot)
+    lvl_bounds = _level_bounds(lot)
     by_level: Dict[int, Tuple[MeshData, MeshData, MeshData]] = {}
     roofs_by_lvl: Dict[int, List[PreparedRoof]] = {}
 
@@ -2040,7 +2397,10 @@ def build_roofs(lot, cut_openings: bool = True) -> Dict[int, Tuple[MeshData, Mes
             _build_grid_roof_surfaces(r, others, rooms, roofs_md)
             _build_roof_ridges(r, others, rooms, roofs_md)
 
-        _build_roof_trim_and_rim(r, others, rooms, trims_md)
+        _build_roof_trim_and_rim(
+            r, others, rooms, trims_md,
+            lot=lot, rooms_by_lvl=rooms_by_lvl, blocks_by_lvl=blocks_by_lvl, lvl_bounds=lvl_bounds,
+        )
 
     for lvl, lvl_roofs in roofs_by_lvl.items():
         _build_gable_walls_for_level(

@@ -125,9 +125,21 @@ def ensure_lot_title(context, name):
         return
     sc = context.scene
     sc.sims4_lot_counter += 1
-    auto = f"Test_Lot_{sc.sims4_lot_counter:02d}"
+    auto = f"Lot_{sc.sims4_lot_counter:02d}"
     lot[PROP_AUTO] = auto
     lot[PROP_TITLE] = auto
+
+
+def redraw_ui():
+    wm = bpy.context.window_manager
+    for w in (wm.windows if wm else []):
+        for a in w.screen.areas:
+            if a.type == 'VIEW_3D':
+                for r in a.regions:
+                    if r.type in ('UI', 'HEADER', 'TOOL_HEADER'):
+                        r.tag_redraw()
+            elif a.type in ('STATUSBAR', 'TOPBAR', 'PROPERTIES'):
+                a.tag_redraw()
 
 
 def redraw_all():

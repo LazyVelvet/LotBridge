@@ -192,7 +192,6 @@ def parse_cfen_cspn(inst: int, buf: bytes, is_spandrel: bool) -> Optional[FenceC
         else:
             f_150, f_154, b_158 = def_150, def_154, 0
 
-        # CSPN (ver >= 4): u32 mat_variant @ post_end + 0 (+0x140)
         post_end = p + 96 + (16 if has_post else 0)
         post_interval = 0
         mat_variant = 0
@@ -409,7 +408,8 @@ def parse_cutout_poly(buf: bytes) -> Optional[List[List[Tuple[float, float]]]]:
     if len(buf) < 12 + cnt * 24:
         return None
     segs = [struct.unpack_from("<6f", buf, 12 + i * 24) for i in range(cnt)]
-    loops = _chain_cutout_segments(segs[4:])
+    # When cnt == 4, segments [0..3] are themselves the rectangular cutout loop.
+    loops = _chain_cutout_segments(segs[4:] if cnt > 4 else segs)
     return loops if loops else None
 
 
@@ -425,20 +425,26 @@ def select_best_meshes(
         return []
     mlod_raw = store.read(T_MLOD, inst, group_id=0)
     if mlod_raw:
-        meshes = decode_modl_meshes(
-            mlod_raw,
-            skip_dropshadow=skip_dropshadow,
-            variant_hash=variant_hash,
-            include_colors=include_colors,
-        )
-        if meshes:
-            return meshes
+        try:
+            meshes = decode_modl_meshes(
+                mlod_raw,
+                skip_dropshadow=skip_dropshadow,
+                variant_hash=variant_hash,
+                include_colors=include_colors,
+            )
+            if meshes:
+                return meshes
+        except Exception as e:
+            print(f"[sims4] MLOD decode failed inst=0x{int(inst) & 0xFFFFFFFFFFFFFFFF:016x}: {e}")
     modl_raw = store.read(T_MODL, inst, group_id=0) or store.read(T_MODL, inst)
     if modl_raw:
-        return decode_modl_meshes(
-            modl_raw,
-            skip_dropshadow=skip_dropshadow,
-            variant_hash=variant_hash,
-            include_colors=include_colors,
-        )
+        try:
+            return decode_modl_meshes(
+                modl_raw,
+                skip_dropshadow=skip_dropshadow,
+                variant_hash=variant_hash,
+                include_colors=include_colors,
+            )
+        except Exception as e:
+            print(f"[sims4] MODL decode failed inst=0x{int(inst) & 0xFFFFFFFFFFFFFFFF:016x}: {e}")
     return []

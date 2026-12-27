@@ -12,7 +12,7 @@ from ..config import (
 )
 from .boxes import _block_polys_2d
 from .curved import arc_sample_points
-from .mesh_data import MeshData, rotate_cell_uv, s4_mat_key, triangulate_2d_with_holes
+from .mesh_data import MeshData, rotate_cell_uv, s4_mat_key, s4_water_mat_key, triangulate_2d_with_holes
 from .stairs import compute_stair_layout
 from .trims import (
     _build_wall_edge_set,
@@ -131,18 +131,25 @@ def build_pool_fountain_basins(lot, level: int) -> Tuple[MeshData, MeshData]:
     r_grids = getattr(lot, "rot_grids", {}) or {}
     li = level - lot.min_level
     l0_grid = u16.get("layer0")
+    l3_grid = u16.get("layer3")
     r0_grid = r_grids.get("layer0")
     l0_arr = l0_grid[li] if (l0_grid is not None and 0 <= li < l0_grid.shape[0]) else None
     r0_arr = r0_grid[li] if (r0_grid is not None and 0 <= li < r0_grid.shape[0]) else None
+    li_water = (level + 1) - lot.min_level
+    if l3_grid is not None and 0 <= li_water < l3_grid.shape[0]:
+        l3_arr = l3_grid[li_water]
+    elif l3_grid is not None and l3_grid.shape[0] == 1:
+        l3_arr = l3_grid[0]
+    else:
+        l3_arr = None
     cflr_cache = {}
+    water_cache = {}
 
-    def _pool_cflr(px: float, py: float):
-        if l0_arr is None or catalogs is None:
-            return (("pool_floors",), 1.0, 1.0, 0)
+    def _cell_quarter(px: float, py: float):
         gz = int(math.floor(px))
         gx = int(math.floor(py))
         if not (0 <= gx < lot.W and 0 <= gz < lot.H):
-            return (("pool_floors",), 1.0, 1.0, 0)
+            return None
         fx = px - gz
         fy = py - gx
         dx, dy = fx - 0.5, fy - 0.5
@@ -150,6 +157,40 @@ def build_pool_fountain_basins(lot, level: int) -> Tuple[MeshData, MeshData]:
             q = 0 if dx < 0 else 2
         else:
             q = 3 if dy < 0 else 1
+        return gx, gz, q
+
+    def _water_cflr(px: float, py: float):
+        if l3_arr is None or catalogs is None:
+            return ("pool_water",)
+        cq = _cell_quarter(px, py)
+        if cq is None:
+            return ("pool_water",)
+        gx, gz, q = cq
+        pal_idx = int(l3_arr[gx, gz, q])
+        if not pal_idx:
+            for qq in range(4):
+                if l3_arr[gx, gz, qq]:
+                    pal_idx = int(l3_arr[gx, gz, qq])
+                    break
+        if not pal_idx:
+            return ("pool_water",)
+        if pal_idx not in water_cache:
+            fkey = palette.get(pal_idx)
+            winfo = (
+                catalogs.get_water_cflr_material(fkey[2])
+                if (fkey and fkey[0] == 0xB4F762C9)
+                else None
+            )
+            water_cache[pal_idx] = s4_water_mat_key(winfo, ("pool_water",))
+        return water_cache[pal_idx]
+
+    def _pool_cflr(px: float, py: float):
+        if l0_arr is None or catalogs is None:
+            return (("pool_floors",), 1.0, 1.0, 0)
+        cq = _cell_quarter(px, py)
+        if cq is None:
+            return (("pool_floors",), 1.0, 1.0, 0)
+        gx, gz, q = cq
         pal_idx = int(l0_arr[gx, gz, q])
         if not pal_idx:
             for qq in range(4):
@@ -200,10 +241,15 @@ def build_pool_fountain_basins(lot, level: int) -> Tuple[MeshData, MeshData]:
                 uv_pts=uvs,
                 mat_key=mk,
             )
+            w_mk = _water_cflr(cx, cy)
+            w_uvs = ((p0[0], p0[1]), (p1[0], p1[1]), (p2[0], p2[1]))
             water_md.add_face(
                 ((p0[0], p0[1], water_z), (p1[0], p1[1], water_z), (p2[0], p2[1], water_z)),
-                mat_key=("pool_water",),
+                uv_pts=w_uvs,
+                mat_key=w_mk,
             )
+            if diag is not None and isinstance(w_mk, tuple) and w_mk and w_mk[0] == "s4_water":
+                diag["water_styled"] = diag.get("water_styled", 0) + 1
 
         if diag is not None:
             key = "fountain_basins" if b.kind == FOUNTAIN_KIND else "pool_basins"

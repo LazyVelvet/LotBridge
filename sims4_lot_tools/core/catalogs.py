@@ -19,7 +19,15 @@ from .pkg_reader import (
     T_CSPN, T_CTPT, T_CUTOUT, T_CWAL, T_FOUND, T_LADDER, T_MATD, T_MODL, T_MTBL, T_OBJD, T_RAIL,
     T_ROOF_MAT, T_ROOF_STYLE, T_ROOF_TRIM, T_STAIR, T_TRIM_PROF, T_WALLTYPE,
 )
-from .rcol_mesh import MaterialInfo, decode_modl_meshes, parse_matd_resource, parse_modl_material
+from .rcol_mesh import (
+    MaterialInfo,
+    WaterMaterialInfo,
+    decode_modl_meshes,
+    parse_ftpt_chunk,
+    parse_matd_resource,
+    parse_modl_material,
+    parse_water_matd_resource,
+)
 
 CFLR_CUTOUT_SHADER = 0x292D042A
 CFLR_CUTOUT_INST = 0xE7FC
@@ -86,7 +94,7 @@ class WallCatalog:
     be_flags: int = 0
     corner_diffuse: Dict[int, RKey] = field(default_factory=dict)  # ((mem_hi) << 4) | tag -> _IMG RKey
     corner_mask: int = 0
-    corner_min_run: int = 0    # cwal + 0xbc (byte 0 flags_u32)
+    corner_min_run: int = 0
     corner_type: int = 0
 
     @property
@@ -169,13 +177,13 @@ def parse_stair_catalog(inst: int, buf: bytes) -> Optional[StairCatalog]:
         _k_70 = rk()
     if pos + 3 > n:
         return None
-    pos += 3  # b_f8, b_f9, b_fb
+    pos += 3
     mat = 0
     if ver >= 7 and pos + 4 <= n:
         mat = struct.unpack_from("<I", buf, pos)[0]
         pos += 4
     if ver >= 8 and pos + 8 <= n:
-        pos += 8  # u64_90
+        pos += 8
     if ver >= 9 and pos < n:
         scnt = buf[pos]
         pos += 1 + scnt * 4
@@ -383,7 +391,6 @@ def parse_walltype_height(buf: bytes) -> Optional[float]:
 
 
 def parse_roof_style(inst: int, buf: bytes) -> Optional[RoofStyleCatalog]:
-    """0x91edbd3e (len=155, ver=5): type_id@0x4f, is_diag@0x93, sides@0x97 (04_roofs/05)."""
     if not buf or len(buf) < 0x98:
         return None
     return RoofStyleCatalog(
@@ -563,12 +570,15 @@ class CatalogCache:
         self._spandrels: Dict[int, Optional[FenceCatalog]] = {}
         self._obj_defs: Dict[int, Optional[ObjectDef]] = {}
         self._ccol: Dict[int, Optional[Tuple[List[RKey], List[RKey]]]] = {}
+        self._opening_data: Dict[Tuple[int, bool], Optional[tuple]] = {}
         self._ftpt_widths: Dict[Tuple[int, int, bool], float] = {}
+        self._ftpt_terrain_cutouts: Dict[Tuple[int, int], List[List[Tuple[float, float]]]] = {}
         self._best_meshes: Dict[Tuple[int, int, int, int], list] = {}
         self._cutouts: Dict[int, Optional[List[List[Tuple[float, float]]]]] = {}
         self._mtbl_cutouts: Optional[Dict[int, Tuple[int, float, float]]] = None
         self._cwals: Dict[int, Optional[WallCatalog]] = {}
         self._cflrs: Dict[int, Optional[FloorCatalog]] = {}
+        self._water_cflrs: Dict[int, Optional[WaterMaterialInfo]] = {}
         self._ctpts: Dict[Tuple[int, int], Optional[RKey]] = {}
         self._matds: Dict[Tuple[int, int], Optional[MaterialInfo]] = {}
 
@@ -716,7 +726,14 @@ class CatalogCache:
         ck = (int(inst), vh, ic)
         if ck not in self._modls:
             buf = self.store.read(T_MODL, inst)
-            self._modls[ck] = decode_modl_meshes(buf, variant_hash=vh, include_colors=include_colors) if buf else []
+            if buf:
+                try:
+                    self._modls[ck] = decode_modl_meshes(buf, variant_hash=vh, include_colors=include_colors)
+                except Exception as e:
+                    print(f"[sims4] MODL decode failed inst=0x{int(inst) & 0xFFFFFFFFFFFFFFFF:016x}: {e}")
+                    self._modls[ck] = []
+            else:
+                self._modls[ck] = []
         return self._modls[ck]
 
     def get_modl_material(self, modl_inst: int, variant_hash: int = 0) -> Optional[MaterialInfo]:
@@ -726,7 +743,14 @@ class CatalogCache:
         ck = (int(modl_inst), vh)
         if ck not in self._modl_mats:
             buf = self.store.read(T_MODL, int(modl_inst))
-            self._modl_mats[ck] = parse_modl_material(buf, variant_hash=vh) if buf else None
+            if buf:
+                try:
+                    self._modl_mats[ck] = parse_modl_material(buf, variant_hash=vh)
+                except Exception as e:
+                    print(f"[sims4] MODL material parse failed inst=0x{int(modl_inst) & 0xFFFFFFFFFFFFFFFF:016x}: {e}")
+                    self._modl_mats[ck] = None
+            else:
+                self._modl_mats[ck] = None
         return self._modl_mats[ck]
 
     def get_trim_material(self, cat) -> Optional[MaterialInfo]:
@@ -837,15 +861,19 @@ class CatalogCache:
         return table.get(int(model_inst))
 
     def get_opening_data(self, guid: int, is_diag: bool, model_idx: int = 0):
-        obj_def = self.get_obj_def(guid)
-        if obj_def is None or not obj_def.models:
+        if not guid:
             return None
-        idx = 1 if (len(obj_def.models) > 1 and is_diag) else 0
-        mk = obj_def.models[idx]
-        loops = self.get_cutout_polys(mk)
-        if not loops:
-            return None
-        return (mk, loops, obj_def.name)
+        key = (int(guid), bool(is_diag))
+        if key not in self._opening_data:
+            obj_def = self.get_obj_def(guid)
+            if obj_def is None or not obj_def.models:
+                self._opening_data[key] = None
+            else:
+                idx = 1 if (len(obj_def.models) > 1 and is_diag) else 0
+                mk = obj_def.models[idx]
+                loops = self.get_cutout_polys(mk)
+                self._opening_data[key] = (mk, loops, obj_def.name) if loops else None
+        return self._opening_data[key]
 
     def get_ftpt_width(self, ftpt_key: RKey, is_diag: bool) -> float:
         if not ftpt_key or not ftpt_key[2]:
@@ -987,6 +1015,25 @@ class CatalogCache:
             return None
         return info
 
+    def get_water_cflr_material(self, inst: int) -> Optional[WaterMaterialInfo]:
+        if not inst:
+            return None
+        key = int(inst)
+        if key not in self._water_cflrs:
+            info: Optional[WaterMaterialInfo] = None
+            cat = self.get_cflr(key)
+            if cat is not None and cat.matd_key[2]:
+                m_type, m_grp, m_inst = cat.matd_key
+                buf = self.store.read(m_type, m_inst, group_id=m_grp) if m_grp else None
+                if buf is None:
+                    buf = self.store.read(m_type, m_inst)
+                if buf:
+                    parsed = parse_water_matd_resource(buf, style_inst=key)
+                    if parsed is not None and parsed.shader_hash == CFLR_CUTOUT_SHADER:
+                        info = parsed
+            self._water_cflrs[key] = info
+        return self._water_cflrs[key]
+
     def get_ctpt_matd_key(self, inst: int, group_id: int = 0) -> Optional[RKey]:
         if not inst:
             return None
@@ -999,6 +1046,79 @@ class CatalogCache:
                 buf = self.store.read(T_CTPT, i)
             self._ctpts[ck] = parse_ctpt_catalog(i, buf) if buf else None
         return self._ctpts[ck]
+
+    def get_ftpt_terrain_cutouts(self, ftpt_key: RKey) -> List[List[Tuple[float, float]]]:
+        if not ftpt_key or not ftpt_key[2]:
+            return []
+        key = (int(ftpt_key[1]), int(ftpt_key[2]))
+        if key not in self._ftpt_terrain_cutouts:
+            buf = self.store.read(ftpt_key[0], ftpt_key[2], group_id=ftpt_key[1]) if ftpt_key[1] else None
+            if buf is None:
+                buf = self.store.read(ftpt_key[0], ftpt_key[2])
+            polys: List[List[Tuple[float, float]]] = []
+            if buf:
+                _tmpl, areas = parse_ftpt_chunk(buf)
+                for _nh, _prio, area_flags, pts in areas:
+                    if (area_flags & 0x100) != 0 and len(pts) >= 3:
+                        polys.append(pts)
+            self._ftpt_terrain_cutouts[key] = polys
+        return self._ftpt_terrain_cutouts[key]
+
+    def prefetch_lot(self, lot):
+        if self.store is None or not self.store.ready or lot is None:
+            return
+        reqs: List[Tuple[int, int]] = []
+        seen_objd = set()
+        seen_ccol = set()
+        for o in getattr(lot, "objects", ()):
+            g = int(getattr(o, "guid", 0))
+            if not g:
+                continue
+            if g not in self._obj_defs and g not in seen_objd:
+                seen_objd.add(g)
+                reqs.append((T_OBJD, g))
+            if g not in self._ccol and g not in seen_ccol:
+                seen_ccol.add(g)
+                reqs.append((T_CCOL, g))
+
+        seen_cwal = set()
+        for seg_list in (
+            getattr(lot, "walls", ()),
+            getattr(lot, "partitions", ()),
+            getattr(lot, "pool_walls", ()),
+            getattr(lot, "roof_walls", ()),
+            getattr(lot, "replace_walls", ()),
+        ):
+            for seg in seg_list:
+                for inst in (getattr(seg, "side_a", 0), getattr(seg, "side_b", 0)):
+                    i = int(inst)
+                    if i and i not in self._cwals and i not in seen_cwal:
+                        seen_cwal.add(i)
+                        reqs.append((T_CWAL, i))
+
+        seen_cflr = set()
+        for inst in (getattr(lot, "floor_palette", None) or {}).values():
+            if isinstance(inst, (tuple, list)) and len(inst) >= 3:
+                t_val, _g_val, i_val = inst[0], inst[1], inst[2]
+                if t_val == T_CFLR and i_val and int(i_val) not in self._cflrs and int(i_val) not in seen_cflr:
+                    seen_cflr.add(int(i_val))
+                    reqs.append((T_CFLR, int(i_val)))
+
+        if not reqs:
+            return
+        raw_map = self.store.batch_read(reqs)
+        for g in seen_objd:
+            buf = raw_map.get((T_OBJD, g))
+            self._obj_defs[g] = parse_objd(g, buf) if buf else None
+        for g in seen_ccol:
+            buf = raw_map.get((T_CCOL, g))
+            self._ccol[g] = parse_ccol_keys(buf) if buf else None
+        for i in seen_cwal:
+            buf = raw_map.get((T_CWAL, i))
+            self._cwals[i] = parse_cwal_catalog(i, buf) if buf else None
+        for i in seen_cflr:
+            buf = raw_map.get((T_CFLR, i))
+            self._cflrs[i] = parse_cflr_catalog(i, buf) if buf else None
 
     def get_ctpt_material(self, inst: int, group_id: int = 0) -> Optional[MaterialInfo]:
         mk = self.get_ctpt_matd_key(inst, group_id=group_id)

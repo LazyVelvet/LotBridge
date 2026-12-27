@@ -2,10 +2,10 @@
 bl_info = {
     "name": "LotBridge for The Sims 4",
     "author": "LazyVelvet",
-    "version": (0, 1, 0),
+    "version": (0, 3, 0),
     "blender": (3, 4, 0),
     "location": "View3D > Sidebar > LotBridge",
-    "description": "Import The Sims 4 lots from .blueprint: architecture, curved walls, exterior, objects, vegetation, and DST/MATD textures",
+    "description": "Import The Sims 4 lots from .blueprint with CC/Mods support: architecture, curved walls, exterior, objects, vegetation, and DST/MATD textures",
     "category": "Import-Export",
 }
 
@@ -27,6 +27,7 @@ if bpy is not None:
     classes = (
         prefs.Sims4Prefs,
         operators.SIMS4_OT_ScanGame,
+        operators.SIMS4_OT_ScanMods,
         operators.SIMS4_OT_ImportBlueprint,
         operators.SIMS4_OT_ToggleImportCat,
         operators.SIMS4_OT_ClearParsed,
@@ -39,6 +40,7 @@ if bpy is not None:
         operators.SIMS4_OT_DeleteLotAsk,
         operators.SIMS4_OT_DeleteLot,
         panels.SIMS4_MT_lot_list,
+        panels.SIMS4_OT_ModsChangedHint,
         panels.SIMS4_PT_ParserPanel,
     )
 else:
@@ -62,7 +64,10 @@ def _update_show_ceilings(self, _context):
     show = bool(self.sims4_show_ceilings)
     for obj in bpy.data.objects:
         if obj.get("sims4_cat") == "ceilings":
-            obj.hide_set(not show)
+            try:
+                obj.hide_set(not show)
+            except RuntimeError:
+                pass
             obj.hide_viewport = not show
 
 
@@ -117,9 +122,10 @@ def register():
 
 def unregister():
     try:
-        from .core.pkg_reader import close_global_store
+        from .core.pkg_reader import close_global_mods_store, close_global_store
         from .core.catalogs import clear_catalog_cache
         clear_catalog_cache()
+        close_global_mods_store()
         close_global_store()
     except Exception:
         pass

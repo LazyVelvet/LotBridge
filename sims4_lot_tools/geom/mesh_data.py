@@ -24,6 +24,29 @@ def s4_mat_key(mat_info, fallback: tuple) -> tuple:
     )
 
 
+def s4_water_mat_key(water_info, fallback: tuple) -> tuple:
+    if water_info is None or not water_info.diffuse_inst:
+        return fallback
+    return (
+        "s4_water",
+        int(water_info.style_inst),
+        int(water_info.diffuse_inst),
+        int(water_info.diffuse_grp),
+        int(water_info.normal_inst),
+        int(water_info.normal_grp),
+        int(water_info.overlay_inst),
+        int(water_info.overlay_grp),
+        tuple(round(c, 4) for c in water_info.diffuse_color[:3]),
+        round(float(water_info.window_tint_color[3]), 4),
+        (round(float(water_info.diffuse_uv_scale[0]), 4), round(float(water_info.diffuse_uv_scale[1]), 4)),
+        (round(float(water_info.normal_uv_scale[0]), 4), round(float(water_info.normal_uv_scale[1]), 4)),
+        (round(float(water_info.overlay_uv_scale[0]), 4), round(float(water_info.overlay_uv_scale[1]), 4)),
+        round(float(water_info.normal_map_scale), 4),
+        round(float(water_info.specular_power), 4),
+        round(float(water_info.specular_strength), 4),
+    )
+
+
 def cwal_tag_for_height(h_m: float) -> int:
     if h_m >= 4.5:
         return 5
@@ -41,18 +64,33 @@ def rotate_cell_uv(
     su: float,
     sv: float,
 ) -> Tuple[float, float]:
-    lx = y - y0
-    ly = x - x0
     r = int(rot_q) & 3
     if r == 1:
-        rx, ry = 1.0 - ly, lx
+        u_dx, v_dx = x, -1.0 - y
     elif r == 2:
-        rx, ry = 1.0 - lx, 1.0 - ly
+        u_dx, v_dx = -1.0 - y, -1.0 - x
     elif r == 3:
-        rx, ry = ly, 1.0 - lx
+        u_dx, v_dx = -1.0 - x, y
     else:
-        rx, ry = lx, ly
-    return ((y0 + rx) * su, (x0 + ry) * sv)
+        u_dx, v_dx = y, x
+    return (u_dx * su, 1.0 - v_dx * sv)
+
+
+def cwal_edge_u_range(
+    x0_bl: float,
+    y0_bl: float,
+    x1_bl: float,
+    y1_bl: float,
+) -> Tuple[float, float]:
+    eps = 1e-5
+    if y1_bl > y0_bl + eps:
+        u_start = y0_bl
+    elif y1_bl < y0_bl - eps:
+        u_start = 64.0 - y0_bl
+    else:
+        u_start = x0_bl if x1_bl > x0_bl + eps else (64.0 - x0_bl)
+    length_cells = max(abs(x1_bl - x0_bl), abs(y1_bl - y0_bl))
+    return (u_start, u_start + length_cells)
 
 
 def wall_uv(
@@ -64,7 +102,8 @@ def wall_uv(
     sv: float = 1.0,
 ) -> Tuple[float, float]:
     h = tag_h if tag_h > 1e-4 else 3.0
-    return (u_local * su, ((z - base_z) / h) * sv)
+    v_dx = 1.0 - (z - base_z) / h
+    return (u_local * su, 1.0 - v_dx * sv)
 
 
 @dataclass
@@ -80,9 +119,16 @@ class MeshData:
     colors: List[List[Tuple[float, float, float, float]]] = field(default_factory=list)  # per-face Color0 (optional)
     cutout_uvs: List[List[Tuple[float, float]]] = field(default_factory=list)            # per-face CutoutUV (optional)
     smooth: bool = False
+    np_verts: Optional[np.ndarray] = None        # (V, 3) float32
+    np_tris: Optional[np.ndarray] = None         # (T, 3) int32
+    np_uvs: Optional[np.ndarray] = None          # (T, 3, 2) float32
+    np_cutout_uvs: Optional[np.ndarray] = None   # (T, 3, 2) float32
+    np_colors: Optional[np.ndarray] = None       # (T, 3, 4) float32
+    np_mat_indices: Optional[np.ndarray] = None
+    np_palette: List[tuple] = field(default_factory=list)
 
     def is_empty(self) -> bool:
-        return not self.faces and not self.edges
+        return not self.faces and not self.edges and (self.np_tris is None or len(self.np_tris) == 0)
 
     def add_face(self, pts3d: Sequence[Tuple[float, float, float]], uv_pts: Optional[Sequence[Tuple[float, float]]] = None,
                  mat_key: tuple = ("default",)):

@@ -20,6 +20,7 @@ from ..config import (
     TRIM_X_OFFSET_PLAT,
 )
 from .boxes import (
+    _arc_chord_unit_pts,
     _block_polys_2d,
     _build_level_block_cache,
     _find_block_at,
@@ -170,6 +171,7 @@ def _prepare_profile_uv(
     pushed_in: bool = False,
     x_clamp: float = 0.01,
     z_max_clip: Optional[float] = None,
+    close_profile: bool = False,
 ) -> Tuple[List[Tuple[float, float]], List[float], List[float]]:
     if len(pts) < 2:
         return [], [], []
@@ -212,7 +214,16 @@ def _prepare_profile_uv(
                 return [], [], []
             raw = clipped_top
 
+    def _maybe_close(seq: List[Tuple[float, float, float, float]]) -> List[Tuple[float, float, float, float]]:
+        if close_profile and not pushed_in and len(seq) >= 2:
+            p0 = seq[0]
+            pn = seq[-1]
+            if (pn[0] - p0[0]) ** 2 + (pn[1] - p0[1]) ** 2 > 1e-8:
+                seq = list(seq) + [p0]
+        return seq
+
     if z_min_stretch is None:
+        raw = _maybe_close(raw)
         return [(p[0], p[1]) for p in raw], [p[2] for p in raw], [p[3] for p in raw]
 
     y_cut = float(z_min_stretch) - float(z_anchor)
@@ -255,6 +266,7 @@ def _prepare_profile_uv(
 
     if len(out) < 2:
         return [], [], []
+    out = _maybe_close(out)
     return [(p[0], p[1]) for p in out], [p[2] for p in out], [p[3] for p in out]
 
 
@@ -394,23 +406,51 @@ def _extrude_trim_run(
             v0b = r0[k + 1]
             v1b = r1[k + 1]
             v1t = r1[k]
+            if (
+                abs(prof_xy[k][0] - prof_xy[k + 1][0]) < 1e-6
+                and abs(v0t[2] - v0b[2]) < 1e-6
+                and abs(v1t[2] - v1b[2]) < 1e-6
+            ):
+                continue
             if z_bots is not None:
                 zb0 = z_bots[i]
                 zb1 = z_bots[nxt]
                 zt_raw = z_anchor + prof_xy[k][1]
-                zb_raw = z_anchor + prof_xy[k + 1][1]
                 if zt_raw <= zb0 + 1e-6 and zt_raw <= zb1 + 1e-6:
                     continue
-                if (
-                    abs(prof_xy[k][0] - prof_xy[k + 1][0]) < 1e-6
-                    and abs(v0t[2] - v0b[2]) < 1e-6
-                    and abs(v1t[2] - v1b[2]) < 1e-6
-                ):
-                    continue
             quad = (v0t, v0b, v1b, v1t)
-            if uv_mode in (1, 2) and (modes[k] > 0.5 or modes[k + 1] > 0.5):
-                off = 64.0 if uv_mode == 2 else 0.0
-                uv_q = [((qp[1] + off) * su, (qp[0] + off) * sv) for qp in quad]
+            use_plan_t = uv_mode in (1, 2) and modes[k] > 0.5
+            use_plan_b = uv_mode in (1, 2) and modes[k + 1] > 0.5
+            if use_plan_t or use_plan_b:
+                vt_base = (1.0 - vs[k]) * sv
+                vb_base = (1.0 - vs[k + 1]) * sv
+                if uv_mode == 2:
+                    dx_ts4 = pts[nxt][1] - pts[i][1]
+                    dz_ts4 = pts[nxt][0] - pts[i][0]
+                    sln = math.hypot(dx_ts4, dz_ts4)
+                    if sln > 1e-6:
+                        tx, tz = dx_ts4 / sln, dz_ts4 / sln
+                    else:
+                        tx, tz = 1.0, 0.0
+                    s_sum = tx + tz
+                    if abs(s_sum) <= 1.52588e-5:
+                        if tz > 0.0:
+                            tx, tz = -tx, -tz
+                    elif s_sum < 0.0:
+                        tx, tz = -tx, -tz
+                    def _plan_uv(vpt: Tuple[float, float, float]) -> Tuple[float, float]:
+                        u_dx = vpt[1] * tx + vpt[0] * tz + 64.0
+                        v_dx = vpt[1] * tz - vpt[0] * tx + 64.0
+                        return (u_dx * su, 1.0 - v_dx * sv)
+                else:
+                    def _plan_uv(vpt: Tuple[float, float, float]) -> Tuple[float, float]:
+                        return (vpt[1] * su, 1.0 - vpt[0] * sv)
+                uv_q = [
+                    _plan_uv(v0t) if use_plan_t else (u0 * su, vt_base),
+                    _plan_uv(v0b) if use_plan_b else (u0 * su, vb_base),
+                    _plan_uv(v1b) if use_plan_b else (u1 * su, vb_base),
+                    _plan_uv(v1t) if use_plan_t else (u1 * su, vt_base),
+                ]
             else:
                 vt_base = (1.0 - vs[k]) * sv
                 vb_base = (1.0 - vs[k + 1]) * sv
@@ -456,6 +496,8 @@ def _extrude_trim_run(
 def _expand_contour_with_edge_styles(
     contour,
     inward: bool = False,
+    block_id: Optional[int] = None,
+    level_arcs: Optional[Sequence[object]] = None,
 ) -> List[Tuple[Tuple[float, float], Tuple[float, float], Dict[str, int]]]:
     pts = contour.pts
     n = len(pts)
@@ -476,32 +518,129 @@ def _expand_contour_with_edge_styles(
             arc_skip.add(c2)
 
     raw_tags = getattr(contour, "edge_tags", ())
+
+    ext_repl: Dict[int, Tuple[List[Tuple[float, float]], Dict[str, int]]] = {}
+    ext_skip: Set[int] = set()
+    unit_edges: List[Tuple[Tuple[int, int], Tuple[int, int], Dict[str, int], Optional[int], bool]] = []
+    if level_arcs and block_id is not None:
+        cx0 = min(p[0] for p in pts)
+        cx1 = max(p[0] for p in pts)
+        cy0 = min(p[1] for p in pts)
+        cy1 = max(p[1] for p in pts)
+        ext_cands = [
+            a for a in level_arcs
+            if a.block_id != block_id and a.edge_tag in (2, 3)
+            and all(cx0 <= p[0] <= cx1 and cy0 <= p[1] <= cy1 for p in a.pts)
+        ]
+        if ext_cands:
+            i = 0
+            while i < n:
+                p0 = pts[i]
+                p1 = pts[(i + 1) % n]
+                st = contour.styles[i] if i < len(contour.styles) else {}
+                etag = raw_tags[i] if i < len(raw_tags) else None
+                ch = (p0, p1)
+                if ch in arc_by_chord or ch in arc_skip:
+                    unit_edges.append((p0, p1, st, etag, True))
+                else:
+                    dx, dy = int(p1[0] - p0[0]), int(p1[1] - p0[1])
+                    steps = max(abs(dx), abs(dy))
+                    if steps >= 1 and (dx == 0 or dy == 0 or abs(dx) == abs(dy)):
+                        sx, sy = dx // steps, dy // steps
+                        for k in range(steps):
+                            u0 = (int(p0[0] + sx * k), int(p0[1] + sy * k))
+                            u1 = (int(p0[0] + sx * (k + 1)), int(p0[1] + sy * (k + 1)))
+                            unit_edges.append((u0, u1, st, etag, False))
+                    else:
+                        unit_edges.append((p0, p1, st, etag, False))
+                i += 1
+            m_u = len(unit_edges)
+            for ext_arc in ext_cands:
+                fwd = _arc_chord_unit_pts(ext_arc)
+                L = len(fwd) - 1
+                if L < 3 or L > m_u:
+                    continue
+                for seq, is_rev in ((fwd, False), (list(reversed(fwd)), True)):
+                    matched = False
+                    for s in range(m_u):
+                        if unit_edges[s][4] or unit_edges[s][0] != seq[0]:
+                            continue
+                        span = [(s + k) % m_u for k in range(L)]
+                        if any(idx in ext_skip or unit_edges[idx][4] for idx in span):
+                            continue
+                        if all(unit_edges[(s + k) % m_u][0] == seq[k] and unit_edges[(s + k) % m_u][1] == seq[k + 1] for k in range(L)):
+                            apts = arc_sample_points(ext_arc)
+                            if is_rev:
+                                apts = list(reversed(apts))
+                            arc_styles = getattr(ext_arc, "styles", None) or {}
+                            st_base = unit_edges[s][2]
+                            st_arc = dict(st_base)
+                            st_arc["_is_arc"] = 1
+                            eff_rev = (is_rev != need_rev)
+                            st_arc["_arc_out_wall"] = int(arc_styles.get("wall_a" if eff_rev else "wall_b", 0) or 0)
+                            st_arc["_edge_tag"] = ext_arc.edge_tag
+                            ext_repl[s] = (apts, st_arc)
+                            ext_skip.update(span)
+                            matched = True
+                            break
+                    if matched:
+                        break
+
     edges: List[Tuple[Tuple[float, float], Tuple[float, float], Dict[str, int]]] = []
-    i = 0
-    while i < n:
-        p0 = pts[i]
-        p1 = pts[(i + 1) % n]
-        st = contour.styles[i] if i < len(contour.styles) else {}
-        etag = raw_tags[i] if i < len(raw_tags) else None
-        ch = (p0, p1)
-        if ch in arc_by_chord:
-            arc = arc_by_chord[ch]
-            arc_pts = arc_sample_points(arc)
-            st_arc = dict(st)
-            st_arc["_is_arc"] = 1
-            if etag is not None:
-                st_arc["_edge_tag"] = etag
-            for k in range(len(arc_pts) - 1):
-                edges.append((arc_pts[k], arc_pts[k + 1], st_arc))
-            i += 1
-        elif ch in arc_skip:
-            i += 1
-        else:
-            st_lin = dict(st) if etag is not None else st
-            if etag is not None:
-                st_lin["_edge_tag"] = etag
-            edges.append(((float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1])), st_lin))
-            i += 1
+    if ext_repl:
+        for s, (u0, u1, st, etag, is_own_arc) in enumerate(unit_edges):
+            if s in ext_repl:
+                apts, st_arc = ext_repl[s]
+                for k in range(len(apts) - 1):
+                    edges.append((apts[k], apts[k + 1], st_arc))
+            elif s in ext_skip:
+                continue
+            elif is_own_arc:
+                ch = (u0, u1)
+                if ch in arc_by_chord:
+                    arc = arc_by_chord[ch]
+                    arc_pts = arc_sample_points(arc)
+                    arc_styles = getattr(arc, "styles", None) or {}
+                    st_arc = dict(st)
+                    st_arc["_is_arc"] = 1
+                    st_arc["_arc_out_wall"] = int(arc_styles.get("wall_a" if need_rev else "wall_b", 0) or 0)
+                    if etag is not None:
+                        st_arc["_edge_tag"] = etag
+                    for k in range(len(arc_pts) - 1):
+                        edges.append((arc_pts[k], arc_pts[k + 1], st_arc))
+            else:
+                st_lin = dict(st) if etag is not None else st
+                if etag is not None:
+                    st_lin["_edge_tag"] = etag
+                edges.append(((float(u0[0]), float(u0[1])), (float(u1[0]), float(u1[1])), st_lin))
+    else:
+        i = 0
+        while i < n:
+            p0 = pts[i]
+            p1 = pts[(i + 1) % n]
+            st = contour.styles[i] if i < len(contour.styles) else {}
+            etag = raw_tags[i] if i < len(raw_tags) else None
+            ch = (p0, p1)
+            if ch in arc_by_chord:
+                arc = arc_by_chord[ch]
+                arc_pts = arc_sample_points(arc)
+                arc_styles = getattr(arc, "styles", None) or {}
+                st_arc = dict(st)
+                st_arc["_is_arc"] = 1
+                st_arc["_arc_out_wall"] = int(arc_styles.get("wall_a" if need_rev else "wall_b", 0) or 0)
+                if etag is not None:
+                    st_arc["_edge_tag"] = etag
+                for k in range(len(arc_pts) - 1):
+                    edges.append((arc_pts[k], arc_pts[k + 1], st_arc))
+                i += 1
+            elif ch in arc_skip:
+                i += 1
+            else:
+                st_lin = dict(st) if etag is not None else st
+                if etag is not None:
+                    st_lin["_edge_tag"] = etag
+                edges.append(((float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1])), st_lin))
+                i += 1
 
     if need_rev:
         edges = [(b, a, st) for (a, b, st) in reversed(edges)]
@@ -600,6 +739,97 @@ def _group_edge_runs(
             runs[0] = (merged_pts, False, runs[0][2])
             runs.pop()
 
+    return runs
+
+
+def _chain_directed_edges(
+    edges: Sequence[Tuple[Tuple[float, float], Tuple[float, float]]],
+    tol: float = 1e-3,
+) -> List[Tuple[List[Tuple[float, float]], bool]]:
+    if not edges:
+        return []
+
+    def _qpt(p: Tuple[float, float]) -> Tuple[int, int]:
+        inv = 1.0 / tol
+        return (int(round(p[0] * inv)), int(round(p[1] * inv)))
+
+    seen_dir: Set[Tuple[Tuple[int, int], Tuple[int, int]]] = set()
+    segs: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[int, int], Tuple[int, int]]] = []
+    out_adj: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    in_deg: Dict[Tuple[int, int], int] = defaultdict(int)
+    out_deg: Dict[Tuple[int, int], int] = defaultdict(int)
+
+    for a, b in edges:
+        qa = _qpt(a)
+        qb = _qpt(b)
+        if qa == qb:
+            continue
+        key = (qa, qb)
+        if key in seen_dir:
+            continue
+        seen_dir.add(key)
+        idx = len(segs)
+        segs.append((a, b, qa, qb))
+        out_adj[qa].append(idx)
+        out_deg[qa] += 1
+        in_deg[qb] += 1
+
+    if not segs:
+        return []
+
+    used = [False] * len(segs)
+
+    def _pick_next(cur_q: Tuple[int, int], prev_dx: float, prev_dy: float) -> Optional[int]:
+        cands = [i for i in out_adj.get(cur_q, ()) if not used[i]]
+        if not cands:
+            return None
+        if len(cands) == 1:
+            return cands[0]
+        prev_ang = math.atan2(prev_dy, prev_dx)
+        best_i = cands[0]
+        best_turn = 1e9
+        for i in cands:
+            sa, sb, _qa, _qb = segs[i]
+            ang = math.atan2(sb[1] - sa[1], sb[0] - sa[0])
+            turn = (ang - prev_ang + math.pi) % (2.0 * math.pi) - math.pi
+            if turn < best_turn:
+                best_turn = turn
+                best_i = i
+        return best_i
+
+    def _trace(start_idx: int) -> Tuple[List[Tuple[float, float]], bool]:
+        used[start_idx] = True
+        a0, b0, qa0, qb0 = segs[start_idx]
+        pts: List[Tuple[float, float]] = [a0, b0]
+        cur_q = qb0
+        prev_dx = b0[0] - a0[0]
+        prev_dy = b0[1] - a0[1]
+        while True:
+            if cur_q == qa0:
+                pts.pop()
+                return (pts, True)
+            nxt = _pick_next(cur_q, prev_dx, prev_dy)
+            if nxt is None:
+                return (pts, False)
+            used[nxt] = True
+            na, nb, _nqa, nqb = segs[nxt]
+            pts.append(nb)
+            prev_dx = nb[0] - na[0]
+            prev_dy = nb[1] - na[1]
+            cur_q = nqb
+
+    runs: List[Tuple[List[Tuple[float, float]], bool]] = []
+    for i, (_a, _b, qa, _qb) in enumerate(segs):
+        if used[i]:
+            continue
+        if in_deg[qa] < out_deg[qa]:
+            runs.append(_trace(i))
+    for i, (_a, _b, qa, _qb) in enumerate(segs):
+        if not used[i] and out_deg[qa] == 1:
+            runs.append(_trace(i))
+    for i in range(len(segs)):
+        if not used[i]:
+            runs.append(_trace(i))
     return runs
 
 
@@ -933,7 +1163,7 @@ def _build_stilts_for_blocks(
         if z_top <= z_base + 0.05:
             continue
         if modl_inst not in modl_cache:
-            modl_cache[modl_inst] = catalogs.get_modl_meshes(modl_inst)
+            modl_cache[modl_inst] = catalogs.get_best_modl_meshes((0x01661233, 0, modl_inst))
         _place_stilt_modl(
             stilt_md, modl_cache[modl_inst],
             px, py, z_base, z_top - 0.01, rot_z, ("fnd_stilts",),
@@ -1139,7 +1369,7 @@ def _place_vents_on_run(
         return
 
     if vent_inst not in vent_cache:
-        vent_cache[vent_inst] = catalogs.get_modl_meshes(vent_inst)
+        vent_cache[vent_inst] = catalogs.get_best_modl_meshes((0x01661233, 0, vent_inst))
     meshes = vent_cache[vent_inst]
     if not meshes:
         return
@@ -1525,7 +1755,11 @@ def build_foundation_trims_and_stilts(lot, level: int) -> Tuple[MeshData, MeshDa
                 else:
                     if not any(base_z > lot.terrain_z_at_bl(p[0], p[1]) + 1e-4 for p in run_pts):
                         continue
-                    min_tz = min(lot.terrain_z_at_bl(p[0], p[1]) for p in run_pts) - 0.05
+                    min_tz = min(
+                        lot.terrain_z_at_bl(p[0] + ox, p[1] + oy)
+                        for p in run_pts
+                        for ox, oy in ((0.0, 0.0), (0.35, 0.0), (-0.35, 0.0), (0.0, 0.35), (0.0, -0.35))
+                    ) - 0.25
                     prof, pvs, pms = _prepare_profile_uv(
                         cat.pts, cat.modes, base_z,
                         z_min_stretch=min_tz,
@@ -1535,7 +1769,7 @@ def build_foundation_trims_and_stilts(lot, level: int) -> Tuple[MeshData, MeshDa
                     _extrude_trim_run(
                         fnd_md, run_pts, is_closed, prof, base_z, mk_f,
                         cap_ends=True,
-                        z_bot_fn=lambda x, y: lot.terrain_z_at_bl(x, y) - 0.05,
+                        z_bot_fn=None,
                         prof_vs=pvs, prof_modes=pms, uv_mode=um_f, uv_scale=(su_f, sv_f),
                     )
                     if not pushed and cat.vent_modl[2]:
@@ -1581,7 +1815,11 @@ def build_foundation_trims_and_stilts(lot, level: int) -> Tuple[MeshData, MeshDa
                 if cat is None:
                     continue
                 mk_fp, su_fp, sv_fp, um_fp = _trim_mat_uv_params(catalogs, cat, ("fnd_trims",))
-                min_tz = min(lot.terrain_z_at_bl(p[0], p[1]) for p in run_pts) - 0.05
+                min_tz = min(
+                    lot.terrain_z_at_bl(p[0] + ox, p[1] + oy)
+                    for p in run_pts
+                    for ox, oy in ((0.0, 0.0), (0.35, 0.0), (-0.35, 0.0), (0.0, 0.35), (0.0, -0.35))
+                ) - 0.25
                 prof, pvs, pms = _prepare_profile_uv(
                     cat.pts, cat.modes, top_z,
                     z_min_stretch=min_tz,
@@ -1591,7 +1829,7 @@ def build_foundation_trims_and_stilts(lot, level: int) -> Tuple[MeshData, MeshDa
                 _extrude_trim_run(
                     fnd_md, run_pts, is_closed, prof, top_z, mk_fp,
                     cap_ends=True,
-                    z_bot_fn=lambda x, y: lot.terrain_z_at_bl(x, y) - 0.05,
+                    z_bot_fn=None,
                     prof_vs=pvs, prof_modes=pms, uv_mode=um_fp, uv_scale=(su_fp, sv_fp),
                 )
 
@@ -1642,6 +1880,7 @@ def build_platform_trims(lot, level: int) -> MeshData:
     cache = _build_level_block_cache(lot, level)
     walls_lvl = [w for w in getattr(lot, "walls", ()) if w.level == level]
     parts_lvl = [p for p in getattr(lot, "partitions", ()) if p.level == level]
+    level_arcs = [a for a in getattr(lot, "arcs", ()) if a.level == level and a.edge_tag in (2, 3)]
     diag = getattr(lot, "trim_diag", None)
 
     for b, _polys, _bbox in cache:
@@ -1654,7 +1893,9 @@ def build_platform_trims(lot, level: int) -> MeshData:
             if len(contour.pts) < 3:
                 continue
             inward = (ci > 0)
-            raw_edges = _expand_contour_with_edge_styles(contour, inward=inward)
+            raw_edges = _expand_contour_with_edge_styles(
+                contour, inward=inward, block_id=b.id, level_arcs=level_arcs,
+            )
             tagged = []
             for ea, eb, st in raw_edges:
                 p_inst = st.get("plat", 0)
@@ -1665,6 +1906,9 @@ def build_platform_trims(lot, level: int) -> MeshData:
                 if cat is None or len(cat.pts) < 2:
                     tagged.append((ea, eb, None))
                     continue
+                is_arc_edge = bool(st.get("_is_arc"))
+                arc_edge_tag = st.get("_edge_tag")
+                arc_out_wall = int(st.get("_arc_out_wall", 0) or 0)
                 for a, b_pt in _subdivide_edge_1m(ea, eb):
                     dx, dy = b_pt[0] - a[0], b_pt[1] - a[1]
                     ln = math.hypot(dx, dy)
@@ -1680,30 +1924,42 @@ def build_platform_trims(lot, level: int) -> MeshData:
                     if level == 0 and abs(z_bot_nb) < 1e-4:
                         z_bot_nb = min(z_bot_nb, lot.terrain_z_at_bl(mx, my))
 
-                    w_full = _edge_find_segment(a, b_pt, walls_lvl)
-                    w_part = None if w_full is not None else _edge_find_segment(a, b_pt, parts_lvl)
                     pushed = False
                     z_top_clip = None
-                    if w_full is not None:
-                        if _wall_has_cwal_plat_push(w_full, catalogs, nx, ny):
+                    if is_arc_edge:
+                        if arc_edge_tag == 3:
+                            if arc_out_wall and (catalogs.get_cwal_be_flags(arc_out_wall) & 2):
+                                pushed = True
+                                if diag is not None:
+                                    diag["plat_pushed"] = diag.get("plat_pushed", 0) + 1
+                            else:
+                                if diag is not None:
+                                    diag["plat_skip_cwal"] = diag.get("plat_skip_cwal", 0) + 1
+                                tagged.append((a, b_pt, None))
+                                continue
+                    else:
+                        w_full = _edge_find_segment(a, b_pt, walls_lvl)
+                        w_part = None if w_full is not None else _edge_find_segment(a, b_pt, parts_lvl)
+                        if w_full is not None:
+                            if _wall_has_cwal_plat_push(w_full, catalogs, nx, ny):
+                                pushed = True
+                                if diag is not None:
+                                    diag["plat_pushed"] = diag.get("plat_pushed", 0) + 1
+                            else:
+                                if diag is not None:
+                                    diag["plat_skip_cwal"] = diag.get("plat_skip_cwal", 0) + 1
+                                tagged.append((a, b_pt, None))
+                                continue
+                        elif w_part is not None:
                             pushed = True
+                            if not _wall_has_cwal_plat_push(w_part, catalogs, nx, ny) and nb is not None and nb.id != b.id and nb.b80 != 0:
+                                hw_h = float(w_part.height_m) if w_part.height_m is not None else 0.0
+                                if hw_h > 1e-4:
+                                    z_top_clip = round(float(nb.base_z) + hw_h, 3)
+                                    if diag is not None:
+                                        diag["plat_clip_hw"] = diag.get("plat_clip_hw", 0) + 1
                             if diag is not None:
                                 diag["plat_pushed"] = diag.get("plat_pushed", 0) + 1
-                        else:
-                            if diag is not None:
-                                diag["plat_skip_cwal"] = diag.get("plat_skip_cwal", 0) + 1
-                            tagged.append((a, b_pt, None))
-                            continue
-                    elif w_part is not None:
-                        pushed = True
-                        if not _wall_has_cwal_plat_push(w_part, catalogs, nx, ny) and nb is not None and nb.id != b.id and nb.b80 != 0:
-                            hw_h = float(w_part.height_m) if w_part.height_m is not None else 0.0
-                            if hw_h > 1e-4:
-                                z_top_clip = round(float(nb.base_z) + hw_h, 3)
-                                if diag is not None:
-                                    diag["plat_clip_hw"] = diag.get("plat_clip_hw", 0) + 1
-                        if diag is not None:
-                            diag["plat_pushed"] = diag.get("plat_pushed", 0) + 1
                     tagged.append((a, b_pt, (p_inst, round(z_bot_nb, 3), pushed, z_top_clip)))
 
             for run_pts, is_closed, tag in _group_edge_runs(tagged):
@@ -1718,6 +1974,7 @@ def build_platform_trims(lot, level: int) -> MeshData:
                     pushed_in=pushed,
                     x_clamp=TRIM_X_OFFSET_PLAT,
                     z_max_clip=z_top_clip,
+                    close_profile=True,
                 )
                 if len(prof) < 2:
                     continue
@@ -1736,60 +1993,59 @@ def build_friezes(lot, level: int) -> MeshData:
         return md
 
     cache = _build_level_block_cache(lot, level)
-    wall_edges = _build_wall_edge_set(lot, level)
     wh = float(lot.wall_height(level))
+    grouped: Dict[Tuple[int, float], List[Tuple[Tuple[float, float], Tuple[float, float]]]] = defaultdict(list)
 
     for b, _polys, _bbox in cache:
         if b.b80 == 0 or b.b81 == 0:
             continue
         ceil_z = float(b.base_z) + wh
+        z_key = round(ceil_z, 4)
 
         for ci, contour in enumerate(b.contours):
             if len(contour.pts) < 3:
                 continue
             inward = (ci > 0)
             raw_edges = _expand_contour_with_edge_styles(contour, inward=inward)
-            tagged = []
-            for a, b_pt, st in raw_edges:
+            for ea, eb, st in raw_edges:
                 fri_inst = st.get("frieze", 0)
                 if not fri_inst or fri_inst == EMPTY_FRIEZE_INST:
-                    tagged.append((a, b_pt, None))
                     continue
                 cat = catalogs.get_frieze(fri_inst)
                 if cat is None or len(cat.pts) < 2:
-                    tagged.append((a, b_pt, None))
                     continue
-                dx, dy = b_pt[0] - a[0], b_pt[1] - a[1]
-                ln = math.hypot(dx, dy)
-                if ln < 1e-5:
-                    continue
-                nx, ny = dy / ln, -dx / ln
-                mx, my = 0.5 * (a[0] + b_pt[0]), 0.5 * (a[1] + b_pt[1])
-                nb = _find_block_at(mx + nx * 0.25, my + ny * 0.25, cache)
-                if nb is not None and nb.id != b.id and nb.b80 != 0 and nb.b81 != 0:
-                    tagged.append((a, b_pt, None))
-                    continue
-                if wall_edges and not _edge_has_segment_on_line(a, b_pt, wall_edges) and not st.get("_is_arc"):
-                    tagged.append((a, b_pt, None))
-                    continue
-                tagged.append((a, b_pt, fri_inst))
+                is_arc_edge = bool(st.get("_is_arc"))
+                sub_edges = _subdivide_edge_1m(ea, eb) if not is_arc_edge else [(ea, eb)]
+                for a, b_pt in sub_edges:
+                    dx, dy = b_pt[0] - a[0], b_pt[1] - a[1]
+                    ln = math.hypot(dx, dy)
+                    if ln < 1e-5:
+                        continue
+                    nx, ny = dy / ln, -dx / ln
+                    mx, my = 0.5 * (a[0] + b_pt[0]), 0.5 * (a[1] + b_pt[1])
+                    nb = _find_block_at(mx + nx * 0.25, my + ny * 0.25, cache)
+                    if nb is not None and nb.id != b.id and nb.b80 != 0 and nb.b81 != 0:
+                        continue
+                    grouped[(fri_inst, z_key)].append((a, b_pt))
 
-            for run_pts, is_closed, fri_inst in _group_edge_runs(tagged):
-                cat = catalogs.get_frieze(fri_inst)
-                if cat is None:
-                    continue
-                mk_fr, su_fr, sv_fr, um_fr = _trim_mat_uv_params(catalogs, cat, ("friezes",))
-                z_anchor = ceil_z - cat.y_max
-                prof, pvs, pms = _prepare_profile_uv(
-                    cat.pts, cat.modes, z_anchor,
-                    z_min_stretch=None,
-                    pushed_in=False,
-                    x_clamp=TRIM_X_OFFSET_FRIEZE,
-                )
-                _extrude_trim_run(
-                    md, run_pts, is_closed, prof, z_anchor, mk_fr, cap_ends=True,
-                    prof_vs=pvs, prof_modes=pms, uv_mode=um_fr, uv_scale=(su_fr, sv_fr),
-                )
+    for (fri_inst, z_key), segs in grouped.items():
+        cat = catalogs.get_frieze(fri_inst)
+        if cat is None:
+            continue
+        mk_fr, su_fr, sv_fr, um_fr = _trim_mat_uv_params(catalogs, cat, ("friezes",))
+        z_anchor = z_key - cat.y_max
+        prof, pvs, pms = _prepare_profile_uv(
+            cat.pts, cat.modes, z_anchor,
+            z_min_stretch=None,
+            pushed_in=False,
+            x_clamp=TRIM_X_OFFSET_FRIEZE,
+            close_profile=True,
+        )
+        for run_pts, is_closed in _chain_directed_edges(segs):
+            _extrude_trim_run(
+                md, run_pts, is_closed, prof, z_anchor, mk_fr, cap_ends=True,
+                prof_vs=pvs, prof_modes=pms, uv_mode=um_fr, uv_scale=(su_fr, sv_fr),
+            )
 
     return md
 
@@ -1805,6 +2061,76 @@ def _build_ext_trim_product_edge_set(lot, level: int) -> Set[Tuple[Tuple[int, in
     return s
 
 
+def _subdivide_grid_edge(
+    a: Tuple[float, float],
+    b: Tuple[float, float],
+) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    dx = b[0] - a[0]
+    dy = b[1] - a[1]
+    adx, ady = abs(dx), abs(dy)
+    if (
+        abs(dx - round(dx)) < 1e-4
+        and abs(dy - round(dy)) < 1e-4
+        and (adx < 1e-4 or ady < 1e-4 or abs(adx - ady) < 1e-4)
+    ):
+        n = max(1, int(round(max(adx, ady))))
+        if n <= 1:
+            return [(a, b)]
+        return [
+            (
+                (a[0] + dx * (i / n), a[1] + dy * (i / n)),
+                (a[0] + dx * ((i + 1) / n), a[1] + dy * ((i + 1) / n)),
+            )
+            for i in range(n)
+        ]
+    return _subdivide_edge_1m(a, b)
+
+
+def _has_outside_floor_on_level(
+    lot,
+    level: int,
+    mx: float,
+    my: float,
+    nx: float,
+    ny: float,
+) -> bool:
+    u16 = getattr(lot, "u16_grids", None)
+    if not u16:
+        return False
+    li = level - lot.min_level
+    if li < 0:
+        return False
+    ox = mx + nx * 0.25
+    oy = my + ny * 0.25
+    gz = int(math.floor(ox))
+    gx = int(math.floor(oy))
+    if not (0 <= gx < lot.W and 0 <= gz < lot.H):
+        return False
+    if abs(nx) > 0.1 and abs(ny) > 0.1:
+        if nx > 0.0:
+            qs = (1, 2) if ny > 0.0 else (2, 3)
+        else:
+            qs = (0, 1) if ny > 0.0 else (0, 3)
+    else:
+        u = (ox - gz) - 0.5
+        v = (oy - gx) - 0.5
+        if abs(u) >= abs(v):
+            qs = (0,) if u < 0.0 else (2,)
+        else:
+            qs = (3,) if v < 0.0 else (1,)
+    layers = ("layer1", "layer0", "layer2") if level == 0 else ("layer0", "layer2")
+    for lk in layers:
+        g = u16.get(lk)
+        if g is None:
+            continue
+        slice_i = 0 if lk == "layer1" else li
+        if 0 <= slice_i < g.shape[0]:
+            vals = [int(g[slice_i, gx, gz, q]) for q in qs]
+            if vals[0] != 0 and all(v == vals[0] for v in vals):
+                return True
+    return False
+
+
 def build_ext_trims(lot, level: int) -> MeshData:
     md = MeshData(name=f"Sims4_ExtTrims_L{level}", level=level, category="ext_trims")
     catalogs = getattr(lot, "catalogs", None)
@@ -1813,69 +2139,76 @@ def build_ext_trims(lot, level: int) -> MeshData:
 
     cache = _build_level_block_cache(lot, level)
     product_edges = _build_ext_trim_product_edge_set(lot, level) if level > 0 else set()
+    diag = getattr(lot, "trim_diag", None)
+    grouped: Dict[Tuple[int, float], List[Tuple[Tuple[float, float], Tuple[float, float]]]] = defaultdict(list)
 
     for b, _polys, _bbox in cache:
         if b.b80 == 0:
             continue
         base_z = float(b.base_z)
+        z_key = round(base_z, 4)
         for ci, contour in enumerate(b.contours):
             if len(contour.pts) < 3:
                 continue
             inward = (ci > 0)
             raw_edges = _expand_contour_with_edge_styles(contour, inward=inward)
-            tagged = []
             for ea, eb, st in raw_edges:
                 ext_inst = st.get("ext", 0)
                 if not ext_inst or ext_inst == DEFAULT_EXT_TRIM_INST:
-                    tagged.append((ea, eb, None))
                     continue
                 cat = catalogs.get_ext_trim(ext_inst)
                 if cat is None or len(cat.pts) < 2:
-                    tagged.append((ea, eb, None))
                     continue
                 is_arc_edge = bool(st.get("_is_arc"))
-                sub_edges = _subdivide_edge_1m(ea, eb) if not is_arc_edge else [(ea, eb)]
+                sub_edges = _subdivide_grid_edge(ea, eb) if not is_arc_edge else [(ea, eb)]
                 for a, b_pt in sub_edges:
-                    if level >= 0:
-                        edge_tag = st.get("_edge_tag")
-                        if is_arc_edge:
-                            if edge_tag != 3:
-                                tagged.append((a, b_pt, None))
-                                continue
-                        elif level > 0:
-                            has_edge_ok = edge_tag in (0, 3)
-                            if not has_edge_ok and product_edges:
-                                has_edge_ok = _edge_has_segment_on_line(a, b_pt, product_edges)
-                            if not has_edge_ok:
-                                tagged.append((a, b_pt, None))
-                                continue
                     dx, dy = b_pt[0] - a[0], b_pt[1] - a[1]
                     ln = math.hypot(dx, dy)
                     if ln < 1e-5:
                         continue
                     nx, ny = dy / ln, -dx / ln
                     mx, my = 0.5 * (a[0] + b_pt[0]), 0.5 * (a[1] + b_pt[1])
+                    if level >= 0:
+                        if _has_outside_floor_on_level(lot, level, mx, my, -nx, -ny):
+                            if diag is not None:
+                                diag["ext_keep_inside_floor"] = diag.get("ext_keep_inside_floor", 0) + 1
+                        else:
+                            edge_tag = st.get("_edge_tag")
+                            if is_arc_edge:
+                                if edge_tag != 3:
+                                    continue
+                            elif level > 0:
+                                has_edge_ok = edge_tag in (0, 3)
+                                if not has_edge_ok and product_edges:
+                                    has_edge_ok = _edge_has_segment_on_line(a, b_pt, product_edges)
+                                if not has_edge_ok:
+                                    continue
                     nb = _find_block_at(mx + nx * 0.25, my + ny * 0.25, cache)
                     if nb is not None and nb.id != b.id and nb.b80 != 0:
-                        tagged.append((a, b_pt, None))
                         continue
-                    tagged.append((a, b_pt, ext_inst))
+                    if not is_arc_edge and level >= 0 and _has_outside_floor_on_level(lot, level, mx, my, nx, ny):
+                        if diag is not None:
+                            diag["ext_skip_outside_floor"] = diag.get("ext_skip_outside_floor", 0) + 1
+                        continue
+                    grouped[(ext_inst, z_key)].append((a, b_pt))
 
-            for run_pts, is_closed, ext_inst in _group_edge_runs(tagged):
-                cat = catalogs.get_ext_trim(ext_inst)
-                if cat is None:
-                    continue
-                mk_e, su_e, sv_e, um_e = _trim_mat_uv_params(catalogs, cat, ("ext_trims",))
-                prof, pvs, pms = _prepare_profile_uv(
-                    cat.pts, cat.modes, base_z,
-                    z_min_stretch=None,
-                    pushed_in=False,
-                    x_clamp=TRIM_X_OFFSET_EXT,
-                )
-                _extrude_trim_run(
-                    md, run_pts, is_closed, prof, base_z, mk_e, cap_ends=True,
-                    prof_vs=pvs, prof_modes=pms, uv_mode=um_e, uv_scale=(su_e, sv_e),
-                )
+    for (ext_inst, z_key), segs in grouped.items():
+        cat = catalogs.get_ext_trim(ext_inst)
+        if cat is None:
+            continue
+        mk_e, su_e, sv_e, um_e = _trim_mat_uv_params(catalogs, cat, ("ext_trims",))
+        prof, pvs, pms = _prepare_profile_uv(
+            cat.pts, cat.modes, z_key,
+            z_min_stretch=None,
+            pushed_in=False,
+            x_clamp=TRIM_X_OFFSET_EXT,
+            close_profile=True,
+        )
+        for run_pts, is_closed in _chain_directed_edges(segs):
+            _extrude_trim_run(
+                md, run_pts, is_closed, prof, z_key, mk_e, cap_ends=True,
+                prof_vs=pvs, prof_modes=pms, uv_mode=um_e, uv_scale=(su_e, sv_e),
+            )
 
     return md
 
