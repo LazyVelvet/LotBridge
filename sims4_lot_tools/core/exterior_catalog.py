@@ -23,9 +23,9 @@ class FenceCatalog:
     diag: List[RKey]
     post: RKey
     arcs: List[List[Tuple[int, int, RKey]]] = field(default_factory=list)
-    f_150: float = 0.0
-    f_154: float = 0.0
-    b_158: int = 0
+    spacing_a: float = 0.0
+    spacing_b: float = 0.0
+    extra_flags: int = 0
     post_interval: int = 0
     mat_variant: int = 0
 
@@ -110,13 +110,13 @@ def parse_cfen_cspn(inst: int, buf: bytes, is_spandrel: bool) -> Optional[FenceC
             return None
         has_9 = ver >= 8
         has_post = ver >= 5
-        def_150, def_154 = 0.0, 0.15
+        default_spacing_a, default_spacing_b = 0.0, 0.15
     else:
         if not (4 <= ver <= 12):
             return None
         has_9 = ver >= 12
         has_post = True
-        def_150, def_154 = 1.0, 0.04
+        default_spacing_a, default_spacing_b = 1.0, 0.04
 
     n = len(buf)
     min_tail = 96 + (16 if has_post else 0)
@@ -188,9 +188,9 @@ def parse_cfen_cspn(inst: int, buf: bytes, is_spandrel: bool) -> Optional[FenceC
                 post = (int(pt), int(pg), int(pi))
 
         if has_9:
-            f_150, f_154, b_158 = struct.unpack_from("<ffB", buf, p - 9)
+            spacing_a, spacing_b, extra_flags = struct.unpack_from("<ffB", buf, p - 9)
         else:
-            f_150, f_154, b_158 = def_150, def_154, 0
+            spacing_a, spacing_b, extra_flags = default_spacing_a, default_spacing_b, 0
 
         post_end = p + 96 + (16 if has_post else 0)
         post_interval = 0
@@ -212,9 +212,9 @@ def parse_cfen_cspn(inst: int, buf: bytes, is_spandrel: bool) -> Optional[FenceC
             diag=diag,
             post=post,
             arcs=parsed_arcs,
-            f_150=float(f_150),
-            f_154=float(f_154),
-            b_158=int(b_158),
+            spacing_a=float(spacing_a),
+            spacing_b=float(spacing_b),
+            extra_flags=int(extra_flags),
             post_interval=int(post_interval),
             mat_variant=int(mat_variant),
         )

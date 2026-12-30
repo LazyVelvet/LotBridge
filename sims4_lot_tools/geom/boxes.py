@@ -5,12 +5,15 @@ from collections import defaultdict
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..config import (
+    CEIL_DROP,
+    SKIRT_INSET,
     FOUNTAIN_BODY_H,
     FOUNTAIN_KIND,
     POOL_KIND,
     SLAB_THICK,
     STILT_FOUNDATION_STUB,
     WALL_HALF_THICK,
+    WALL_TOP_DROP,
 )
 from .curved import (
     arc_sample_points,
@@ -27,6 +30,7 @@ from .curved import (
 )
 from .mesh_data import (
     MeshData,
+    clip_poly_by_halfplane,
     cwal_edge_u_range,
     cwal_tag_for_height,
     expand_contour_with_arcs,
@@ -39,8 +43,6 @@ from .mesh_data import (
 )
 
 
-# =============================================================================
-# =============================================================================
 
 def is_stilt_foundation(block, catalogs=None) -> bool:
     if block.level != 0 or block.kind != 0 or not block.contours:
@@ -274,8 +276,6 @@ def _add_vertical_strip(
                 md.add_face((v0b, v1b, v1t, v0t), mat_key=mat_key)
 
 
-# =============================================================================
-# =============================================================================
 
 def _block_has_trim_style(block, style_key: str, catalogs, getter_name: str) -> bool:
     if catalogs is None:
@@ -301,7 +301,7 @@ def build_foundations_and_platforms(lot, level: int, use_trims: bool = False) ->
     trims_active = bool(use_trims and catalogs is not None)
     cache = _build_level_block_cache(lot, level)
     for b, polys, _bbox in cache:
-        if b.b80 == 0:
+        if b.has_floor == 0:
             continue
         outer = polys[0]
         holes = polys[1:]
@@ -383,8 +383,6 @@ def build_foundations_and_platforms(lot, level: int, use_trims: bool = False) ->
     return found_md, plat_md
 
 
-# =============================================================================
-# =============================================================================
 
 def _rot_q(r_arr, gx: int, gz: int, q: int) -> int:
     if r_arr is None:
@@ -450,7 +448,7 @@ def _resolve_floor_point(
         if clipped_by_arc:
             if level > 0:
                 bb = _find_block_at(cx, cy, cache_below)
-                if bb is not None and bb.b81 != 0:
+                if bb is not None and bb.has_ceiling != 0:
                     return ("slab", float(bb.base_z) + lot.wall_height(level - 1), pal0, rot0)
                 if in_arc_lune:
                     return None
@@ -462,7 +460,7 @@ def _resolve_floor_point(
             bb = _find_block_at(cx, cy, cache_below)
             if bb is not None:
                 return ("slab", float(bb.base_z) + lot.wall_height(level - 1), pal0, rot0)
-        return ("slab", lot.level_z(level) + (lot.f_2d4 if level < 0 else lot.f_2d0), pal0, rot0)
+        return ("slab", lot.level_z(level) + (lot.below_z_offset if level < 0 else lot.above_z_offset), pal0, rot0)
 
     if level != 0 and l2_arr is not None and l2_arr[gx, gz, q] != 0:
         if trans_roof_polys and _in_any_poly(cx, cy, trans_roof_polys):
@@ -471,12 +469,12 @@ def _resolve_floor_point(
         rot2 = _rot_q(r2_arr, gx, gz, q)
         bb = _find_block_at(cx, cy, cache_below)
         if bb is not None:
-            if bb.b81 == 0:
+            if bb.has_ceiling == 0:
                 return None
             return ("slab", float(bb.base_z) + lot.wall_height(level - 1), pal2, rot2)
         if clipped_by_arc and in_arc_lune:
             return None
-        return ("slab", lot.level_z(level) + (lot.f_2d4 if level < 0 else lot.f_2d0), pal2, rot2)
+        return ("slab", lot.level_z(level) + (lot.below_z_offset if level < 0 else lot.above_z_offset), pal2, rot2)
 
     if level == 0 and l1_arr is not None and l1_arr[gx, gz, q] != 0:
         return ("ground_tile", 0.0, int(l1_arr[gx, gz, q]), _rot_q(r1_arr, gx, gz, q))
@@ -499,6 +497,58 @@ def _resolve_floor_quarter(
         clipped_by_arc=False,
         trans_roof_polys=trans_roof_polys,
     )
+
+
+def _add_floor_slab_skirts(floors_md: MeshData) -> int:
+    edge_counts: Dict[Tuple[tuple, tuple], int] = {}
+    edge_info: Dict[Tuple[tuple, tuple], Tuple[tuple, tuple]] = {}
+    verts = floors_md.verts
+    faces = floors_md.faces
+    for f in faces:
+        n = len(f)
+        if n < 3:
+            continue
+        for i in range(n):
+            p0 = verts[f[i]]
+            p1 = verts[f[(i + 1) % n]]
+            if abs(p0[2] - p1[2]) > 1e-4:
+                continue
+            k0 = (round(p0[0], 4), round(p0[1], 4), round(p0[2], 4))
+            k1 = (round(p1[0], 4), round(p1[1], 4), round(p1[2], 4))
+            if k0 == k1:
+                continue
+            rev = (k1, k0)
+            if edge_counts.get(rev, 0) > 0:
+                edge_counts[rev] -= 1
+                if edge_counts[rev] == 0:
+                    del edge_counts[rev]
+                    edge_info.pop(rev, None)
+            else:
+                key = (k0, k1)
+                edge_counts[key] = edge_counts.get(key, 0) + 1
+                edge_info[key] = (p0, p1)
+
+    added = 0
+    for (k0, k1), cnt in edge_counts.items():
+        if cnt <= 0:
+            continue
+        p0, p1 = edge_info[(k0, k1)]
+        dx = p1[0] - p0[0]
+        dy = p1[1] - p0[1]
+        ln = math.hypot(dx, dy)
+        if ln < 1e-5:
+            continue
+        nx = -dy / ln
+        ny = dx / ln
+        q0 = (p0[0], p0[1], p0[2])
+        q1 = (p1[0], p1[1], p1[2])
+        q2 = (p0[0] + nx * SKIRT_INSET, p0[1] + ny * SKIRT_INSET, p0[2] - CEIL_DROP)
+        q3 = (p1[0] + nx * SKIRT_INSET, p1[1] + ny * SKIRT_INSET, p1[2] - CEIL_DROP)
+        edge_mk = ("slab_edges",)
+        floors_md.add_face((q1, q0, q2), uv_pts=((ln, 0.0), (0.0, 0.0), (0.0, CEIL_DROP)), mat_key=edge_mk)
+        floors_md.add_face((q1, q2, q3), uv_pts=((ln, 0.0), (0.0, CEIL_DROP), (ln, CEIL_DROP)), mat_key=edge_mk)
+        added += 1
+    return added
 
 
 def build_floors_and_ceilings(lot, level: int) -> Tuple[MeshData, MeshData]:
@@ -553,29 +603,6 @@ def build_floors_and_ceilings(lot, level: int) -> Tuple[MeshData, MeshData]:
     cutout_floor = get_stair_cutout_cells(lot, level)
     cutout_ceil = get_stair_cutout_cells(lot, level + 1)
 
-    slab_edge_counts: Dict[Tuple[Tuple[int, int], Tuple[int, int], int], int] = defaultdict(int)
-    slab_edges_raw: List[Tuple[Tuple[float, float], Tuple[float, float], float]] = []
-
-    def _q_slab_pt(pt: Tuple[float, float]) -> Tuple[int, int]:
-        return (int(round(pt[0] * 10000.0)), int(round(pt[1] * 10000.0)))
-
-    def _record_slab_poly(poly_ccw: Sequence[Tuple[float, float]], z_val: float):
-        pts_u = list(poly_ccw)
-        if len(pts_u) < 3:
-            return
-        if poly_signed_area(pts_u) < 0.0:
-            pts_u.reverse()
-        qz = int(round(z_val * 1000.0))
-        m_p = len(pts_u)
-        for idx_p in range(m_p):
-            pa = pts_u[idx_p]
-            pb = pts_u[(idx_p + 1) % m_p]
-            qa, qb = _q_slab_pt(pa), _q_slab_pt(pb)
-            if qa == qb:
-                continue
-            slab_edge_counts[(qa, qb, qz)] += 1
-            slab_edges_raw.append((pa, pb, z_val))
-
     arc_sectors_floor = collect_arc_sectors_for_level(lot, (level, level - 1))
     arc_lunes_floor = collect_arc_lunes_for_level(lot, (level, level - 1)) if arc_sectors_floor else ()
     trans_roof_cur = _transparent_roof_polys_for_level(lot, level) if level > 0 else ()
@@ -617,8 +644,6 @@ def build_floors_and_ceilings(lot, level: int) -> Tuple[MeshData, MeshData]:
                             continue
                         src, z, pal_idx, rot_q = r
                         fmk, su, sv = _cflr_mat(pal_idx, ("floors",))
-                        if src != "ground_tile" and level > 0:
-                            _record_slab_poly(poly, z)
                         for t0, t1, t2 in fan_triangulate_convex(poly, ccw=True):
                             uvs = (
                                 rotate_cell_uv(t0[0], t0[1], x0, y0, rot_q, su, sv),
@@ -673,8 +698,6 @@ def build_floors_and_ceilings(lot, level: int) -> Tuple[MeshData, MeshData]:
                     uv_pts=uvs,
                     mat_key=fmk,
                 )
-                if level > 0:
-                    _record_slab_poly(quad_pts, z)
             else:
                 for q, r in enumerate(res):
                     if r is None:
@@ -702,57 +725,9 @@ def build_floors_and_ceilings(lot, level: int) -> Tuple[MeshData, MeshData]:
                             uv_pts=uvs,
                             mat_key=fmk,
                         )
-                        if level > 0:
-                            _record_slab_poly((p0, p1, p2), z)
 
-    if level > 0 and slab_edges_raw:
-        wall_edges_cur = set()
-        for w in lot.walls:
-            if w.level == level:
-                a, b = w.a, w.b
-                dx = b[0] - a[0]
-                dy = b[1] - a[1]
-                steps = max(abs(dx), abs(dy))
-                if steps >= 1 and (dx == 0 or dy == 0 or abs(dx) == abs(dy)):
-                    sx, sy = dx // steps, dy // steps
-                    for k in range(steps):
-                        p0 = (a[0] + sx * k, a[1] + sy * k)
-                        p1 = (a[0] + sx * (k + 1), a[1] + sy * (k + 1))
-                        ek = (p0, p1) if p0 < p1 else (p1, p0)
-                        wall_edges_cur.add(ek)
-
-        arc_wall_segs = set()
-        for arc in getattr(lot, "arcs", ()):
-            if arc.level == level and arc.edge_tag == 3:
-                apts = arc_sample_points(arc)
-                for k_a in range(len(apts) - 1):
-                    qa, qb = _q_slab_pt(apts[k_a]), _q_slab_pt(apts[k_a + 1])
-                    arc_wall_segs.add((qa, qb))
-                    arc_wall_segs.add((qb, qa))
-
-        def _has_wall_on_edge(p0, p1) -> bool:
-            qa, qb = _q_slab_pt(p0), _q_slab_pt(p1)
-            if (qa, qb) in arc_wall_segs:
-                return True
-            if abs(p0[0] - round(p0[0])) < 1e-4 and abs(p0[1] - round(p0[1])) < 1e-4 and abs(p1[0] - round(p1[0])) < 1e-4 and abs(p1[1] - round(p1[1])) < 1e-4:
-                k0 = (int(round(p0[0])), int(round(p0[1])))
-                k1 = (int(round(p1[0])), int(round(p1[1])))
-                ek = (k0, k1) if k0 < k1 else (k1, k0)
-                return ek in wall_edges_cur
-            return False
-
-        for pa, pb, z_top in slab_edges_raw:
-            qa, qb = _q_slab_pt(pa), _q_slab_pt(pb)
-            qz = int(round(z_top * 1000.0))
-            if slab_edge_counts.get((qb, qa, qz), 0) > 0:
-                continue
-            if _has_wall_on_edge(pa, pb):
-                continue
-            z_bot = z_top - SLAB_THICK
-            floors_md.add_face(
-                ((pa[0], pa[1], z_bot), (pb[0], pb[1], z_bot), (pb[0], pb[1], z_top), (pa[0], pa[1], z_top)),
-                mat_key=("floors",),
-            )
+    if level > 0 and floors_md.faces:
+        _add_floor_slab_skirts(floors_md)
 
     # layer2 -> layer5, layer0 -> layer6.
     l5_above = l5_grid[li_above] if (l5_grid is not None and 0 <= li_above < l5_grid.shape[0]) else None
@@ -788,22 +763,23 @@ def build_floors_and_ceilings(lot, level: int) -> Tuple[MeshData, MeshData]:
 
         def _resolve_ceil_z(cx_: float, cy_: float, from_l6_: bool) -> Optional[float]:
             b = _find_block_at(cx_, cy_, cache_cur)
+            ceil_drop = CEIL_DROP
             if not from_l6_:
                 if b is not None:
-                    if b.b81 == 0:
+                    if b.has_ceiling == 0:
                         return None
-                    return float(b.base_z) + h_lvl - SLAB_THICK
-                return lot.level_z(level) + h_lvl - SLAB_THICK
+                    return float(b.base_z) + h_lvl - ceil_drop
+                return lot.level_z(level) + h_lvl - ceil_drop
             if level < 0:
-                if b is None or b.b81 == 0:
+                if b is None or b.has_ceiling == 0:
                     return None
-                return float(b.base_z) + h_lvl - SLAB_THICK
+                return float(b.base_z) + h_lvl - ceil_drop
             b_above = _find_block_at(cx_, cy_, cache_above)
             if b_above is not None:
-                return float(b_above.floor_z) - SLAB_THICK
+                return float(b_above.floor_z) - ceil_drop
             if b is not None:
-                return float(b.base_z) + h_lvl - SLAB_THICK
-            return lot.level_z(level + 1) + lot.f_2d0 - SLAB_THICK
+                return float(b.base_z) + h_lvl - ceil_drop
+            return lot.level_z(level + 1) + lot.above_z_offset - ceil_drop
 
         for gx in range(W):
             for gz in range(H):
@@ -906,8 +882,6 @@ def build_floors_and_ceilings(lot, level: int) -> Tuple[MeshData, MeshData]:
     return floors_md, ceil_md
 
 
-# =============================================================================
-# =============================================================================
 
 BASEMENT_TOP_DROP = 0.01
 
@@ -964,6 +938,17 @@ def _add_wall_prism_miter(
     mat_right: Optional[tuple] = None,
     uv_left: Optional[Sequence[Tuple[float, float]]] = None,
     uv_right: Optional[Sequence[Tuple[float, float]]] = None,
+    uv_cap_a_left: Optional[Sequence[Tuple[float, float]]] = None,
+    uv_cap_a_right: Optional[Sequence[Tuple[float, float]]] = None,
+    uv_cap_b_left: Optional[Sequence[Tuple[float, float]]] = None,
+    uv_cap_b_right: Optional[Sequence[Tuple[float, float]]] = None,
+    uv_cap_a_full: Optional[Sequence[Tuple[float, float]]] = None,
+    uv_cap_b_full: Optional[Sequence[Tuple[float, float]]] = None,
+    mat_cap_a_full: Optional[tuple] = None,
+    mat_cap_b_full: Optional[tuple] = None,
+    top_md: Optional[MeshData] = None,
+    top_md_left: Optional[MeshData] = None,
+    top_md_right: Optional[MeshData] = None,
 ):
     alb = (p_al[0], p_al[1], zb_a)
     blb = (p_bl[0], p_bl[1], zb_b)
@@ -980,66 +965,183 @@ def _add_wall_prism_miter(
     md.add_face((blb, alb, alt, blt), uv_pts=uv_left, mat_key=mk_l)
     md.add_face((arb, brb, brt, art), uv_pts=uv_right, mat_key=mk_r)
     if draw_top:
-        md.add_face((art, brt, blt, alt), mat_key=mat_key)
+        default_top = top_md if top_md is not None else md
+        t_left = top_md_left if top_md_left is not None else default_top
+        t_right = top_md_right if top_md_right is not None else default_top
+        if t_left is not t_right:
+            amt = (0.5 * (art[0] + alt[0]), 0.5 * (art[1] + alt[1]), 0.5 * (art[2] + alt[2]))
+            bmt = (0.5 * (brt[0] + blt[0]), 0.5 * (brt[1] + blt[1]), 0.5 * (brt[2] + blt[2]))
+            t_right.add_face((art, brt, bmt, amt), mat_key=mat_key)
+            t_left.add_face((amt, bmt, blt, alt), mat_key=mat_key)
+        else:
+            default_top.add_face((art, brt, blt, alt), mat_key=mat_key)
     if draw_bot:
         md.add_face((alb, blb, brb, arb), mat_key=mat_key)
     if cap_a:
-        md.add_face((alb, arb, art, alt), mat_key=mat_key)
+        if uv_cap_a_full is not None:
+            md.add_face(
+                (alb, arb, art, alt),
+                uv_pts=uv_cap_a_full,
+                mat_key=mat_cap_a_full if mat_cap_a_full is not None else mk_r,
+            )
+        elif uv_cap_a_left is not None and uv_cap_a_right is not None:
+            amx = 0.5 * (p_al[0] + p_ar[0])
+            amy = 0.5 * (p_al[1] + p_ar[1])
+            amb = (amx, amy, zb_a)
+            amt = (amx, amy, zt_a)
+            md.add_face((alb, amb, amt, alt), uv_pts=uv_cap_a_left, mat_key=mk_l)
+            md.add_face((amb, arb, art, amt), uv_pts=uv_cap_a_right, mat_key=mk_r)
+        else:
+            md.add_face((alb, arb, art, alt), mat_key=mat_key)
     if cap_b:
-        md.add_face((brb, blb, blt, brt), mat_key=mat_key)
+        if uv_cap_b_full is not None:
+            md.add_face(
+                (brb, blb, blt, brt),
+                uv_pts=uv_cap_b_full,
+                mat_key=mat_cap_b_full if mat_cap_b_full is not None else mk_l,
+            )
+        elif uv_cap_b_left is not None and uv_cap_b_right is not None:
+            bmx = 0.5 * (p_bl[0] + p_br[0])
+            bmy = 0.5 * (p_bl[1] + p_br[1])
+            bmb = (bmx, bmy, zb_b)
+            bmt = (bmx, bmy, zt_b)
+            md.add_face((brb, bmb, bmt, brt), uv_pts=uv_cap_b_right, mat_key=mk_r)
+            md.add_face((bmb, blb, blt, bmt), uv_pts=uv_cap_b_left, mat_key=mk_l)
+        else:
+            md.add_face((brb, blb, blt, brt), mat_key=mat_key)
 
 
-def _has_upper_slab_near_edge(lot, level: int, mx: float, my: float, nx: float, ny: float) -> bool:
-    li_above = (level + 1) - lot.min_level
-    u16 = lot.u16_grids
-    l0 = u16.get("layer0")
-    l2 = u16.get("layer2")
-    l0a = l0[li_above] if (l0 is not None and 0 <= li_above < l0.shape[0]) else None
-    l2a = l2[li_above] if (l2 is not None and 0 <= li_above < l2.shape[0]) else None
-    if l0a is None and l2a is None:
-        return False
-    for sign in (-0.25, 0.25):
-        px = mx + nx * sign
-        py = my + ny * sign
-        gz = int(math.floor(px))
-        gx = int(math.floor(py))
-        if 0 <= gx < lot.W and 0 <= gz < lot.H:
-            if (l0a is not None and (l0a[gx, gz] != 0).any()) or (l2a is not None and (l2a[gx, gz] != 0).any()):
-                return True
-    return False
+def _split_top_caps_open_under_floors(
+    top_caps_md: MeshData,
+    top_caps_open_md: MeshData,
+    floors_above_md: MeshData,
+    cap_mat_key: tuple,
+    z_tol: float = 0.02,
+    area_eps: float = 1e-7,
+) -> None:
+    if not top_caps_open_md.faces or not floors_above_md.faces:
+        return
 
-
-def _has_roof_above_edge(lot, level: int, mx: float, my: float) -> bool:
-    roofs = getattr(lot, "roofs", None)
-    if not roofs:
-        return False
-    gx = my
-    gz = mx
-    target_lvl = level + 1
-    for r in roofs:
-        g = r.get("geom")
-        if not g:
+    f_tris = []
+    for fi, f in enumerate(floors_above_md.faces):
+        mk = floors_above_md.mat_keys[fi] if fi < len(floors_above_md.mat_keys) else ()
+        if mk == ("slab_edges",):
             continue
-        p0 = g["pt_min"]
-        if int(p0[2]) != target_lvl:
+        if len(f) < 3:
             continue
-        p1 = g["pt_max"]
-        ef = g.get("eave_flags") or [0, 0, 0, 0]
-        pad = max(ef) * 0.5 + 0.15
-        if g.get("extra_u32", 0) & 1:
-            dpts = g.get("diag_pts") or []
-            if len(dpts) >= 6:
-                xs = [p[0] for p in dpts[2:6]]
-                zs = [p[1] for p in dpts[2:6]]
-                if min(xs) - pad <= gx <= max(xs) + pad and min(zs) - pad <= gz <= max(zs) + pad:
-                    return True
+        ps = [floors_above_md.verts[vi] for vi in f]
+        zs = [p[2] for p in ps]
+        if max(zs) - min(zs) > 1e-3:
+            continue
+        fz = zs[0]
+        p0 = (ps[0][0], ps[0][1])
+        for k in range(1, len(ps) - 1):
+            tri = [p0, (ps[k][0], ps[k][1]), (ps[k + 1][0], ps[k + 1][1])]
+            area = poly_signed_area(tri)
+            if abs(area) <= area_eps:
                 continue
-        if (p0[0] - pad <= gx <= p1[0] + pad) and (p0[1] - pad <= gz <= p1[1] + pad):
-            return True
-    return False
+            if area < 0.0:
+                tri.reverse()
+            tx0 = min(p[0] for p in tri)
+            tx1 = max(p[0] for p in tri)
+            ty0 = min(p[1] for p in tri)
+            ty1 = max(p[1] for p in tri)
+            f_tris.append((tri, fz, tx0, tx1, ty0, ty1))
+
+    if not f_tris:
+        return
+
+    old_verts = top_caps_open_md.verts
+    old_faces = top_caps_open_md.faces
+    new_open = MeshData(name=top_caps_open_md.name, level=top_caps_open_md.level, category=top_caps_open_md.category)
+    changed = False
+
+    for f in old_faces:
+        if len(f) < 3:
+            continue
+        ps3 = [old_verts[vi] for vi in f]
+        zs = [p[2] for p in ps3]
+        if max(zs) - min(zs) > 1e-3:
+            new_open.add_face(ps3, mat_key=cap_mat_key)
+            continue
+        pz = zs[0]
+        poly2 = [(p[0], p[1]) for p in ps3]
+        p_area = poly_signed_area(poly2)
+        if abs(p_area) <= area_eps:
+            continue
+        if p_area < 0.0:
+            poly2.reverse()
+        px0 = min(p[0] for p in poly2)
+        px1 = max(p[0] for p in poly2)
+        py0 = min(p[1] for p in poly2)
+        py1 = max(p[1] for p in poly2)
+
+        rem: List[List[Tuple[float, float]]] = [poly2]
+        covered: List[List[Tuple[float, float]]] = []
+        hit_any = False
+
+        for tri, fz, tx0, tx1, ty0, ty1 in f_tris:
+            if abs(pz - fz) > z_tol:
+                continue
+            if tx1 <= px0 + 1e-6 or tx0 >= px1 - 1e-6 or ty1 <= py0 + 1e-6 or ty0 >= py1 - 1e-6:
+                continue
+            next_rem: List[List[Tuple[float, float]]] = []
+            for p in rem:
+                qx0 = min(v[0] for v in p)
+                qx1 = max(v[0] for v in p)
+                qy0 = min(v[1] for v in p)
+                qy1 = max(v[1] for v in p)
+                if tx1 <= qx0 + 1e-6 or tx0 >= qx1 - 1e-6 or ty1 <= qy0 + 1e-6 or ty0 >= qy1 - 1e-6:
+                    next_rem.append(p)
+                    continue
+                cur = p
+                outs: List[List[Tuple[float, float]]] = []
+                for ei in range(3):
+                    a = tri[ei]
+                    b = tri[(ei + 1) % 3]
+                    in_part = clip_poly_by_halfplane(cur, a[0], a[1], b[0], b[1])
+                    if len(in_part) >= 3 and abs(poly_signed_area(in_part)) > area_eps:
+                        out_part = clip_poly_by_halfplane(cur, b[0], b[1], a[0], a[1])
+                        if len(out_part) >= 3 and abs(poly_signed_area(out_part)) > area_eps:
+                            outs.append(out_part)
+                        cur = in_part
+                    else:
+                        cur = []
+                        break
+                if len(cur) >= 3 and abs(poly_signed_area(cur)) > area_eps:
+                    hit_any = True
+                    covered.append(cur)
+                    next_rem.extend(outs)
+                else:
+                    next_rem.append(p)
+            rem = next_rem
+            if not rem:
+                break
+
+        if not hit_any:
+            new_open.add_face(ps3, mat_key=cap_mat_key)
+        else:
+            changed = True
+            for cp in covered:
+                if len(cp) >= 3 and abs(poly_signed_area(cp)) > area_eps:
+                    top_caps_md.add_face([(x, y, pz) for x, y in cp], mat_key=cap_mat_key)
+            for op in rem:
+                if len(op) >= 3 and abs(poly_signed_area(op)) > area_eps:
+                    new_open.add_face([(x, y, pz) for x, y in op], mat_key=cap_mat_key)
+
+    if changed:
+        top_caps_open_md.verts = new_open.verts
+        top_caps_open_md.faces = new_open.faces
+        top_caps_open_md.uvs = new_open.uvs
+        top_caps_open_md.mat_keys = new_open.mat_keys
 
 
-def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tuple[MeshData, MeshData]:
+def build_walls_and_partitions(
+    lot,
+    level: int,
+    cut_openings: bool = True,
+    floors_above_md: Optional[MeshData] = None,
+) -> Tuple[MeshData, MeshData, MeshData, MeshData]:
     from .openings import (
         build_wall_panel_with_cutouts,
         collect_openings_for_level,
@@ -1048,6 +1150,8 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
 
     walls_md = MeshData(name=f"Sims4_Walls_L{level}", level=level, category="walls")
     parts_md = MeshData(name=f"Sims4_Partitions_L{level}", level=level, category="partitions")
+    top_caps_md = MeshData(name=f"Sims4_WallTopCaps_L{level}", level=level, category="wall_top_caps")
+    top_caps_open_md = MeshData(name=f"Sims4_WallTopCapsOpen_L{level}", level=level, category="wall_top_caps_open")
     openings_lvl = collect_openings_for_level(lot, level) if cut_openings else []
 
     cache = _build_level_block_cache(lot, level, kinds=(0, FOUNTAIN_KIND, POOL_KIND))
@@ -1113,8 +1217,8 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
         return out_arcs
 
     arcs_cur_map = _unique_wall_arcs(level)
-    arcs_above_keys = set(_unique_wall_arcs(level + 1).keys())
     arcs_below_keys = set(_unique_wall_arcs(level - 1).keys())
+    arcs_above_keys = set(_unique_wall_arcs(level + 1).keys())
 
     curved_std = []
     curved_pool = []
@@ -1124,9 +1228,12 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
         else:
             curved_std.append((uk_xy, arc))
 
-    def _unit_wall_edges(lvl_target: int) -> set:
+    def _unit_wall_edges(lvl_target: int, include_pool: bool = False) -> set:
         edges = set()
-        for ww in lot.walls:
+        src = list(lot.walls)
+        if include_pool:
+            src.extend(getattr(lot, "pool_walls", ()))
+        for ww in src:
             if ww.level != lvl_target:
                 continue
             ddx = ww.b[0] - ww.a[0]
@@ -1140,8 +1247,102 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                     edges.add((p0, p1) if p0 < p1 else (p1, p0))
         return edges
 
-    edges_above = _unit_wall_edges(level + 1)
     edges_below = _unit_wall_edges(level - 1)
+    edges_above = _unit_wall_edges(level + 1, include_pool=True)
+    if getattr(lot, "roofs", None):
+        from .roofs import PreparedRoof, _collect_gable_wall_runs
+        for rr_raw in lot.roofs:
+            rr = PreparedRoof(lot, rr_raw)
+            if not rr.valid or rr.level != level + 1 or rr.type_id not in (1, 5, 6) or rr.is_diag:
+                continue
+            for run in _collect_gable_wall_runs(rr):
+                i_r = 0
+                n_r = len(run)
+                while i_r < n_r - 1:
+                    j_r = min(i_r + 2, n_r - 1)
+                    if j_r - i_r == 2:
+                        pts_r = [rr.grid_to_world(*run[k_r]) for k_r in range(i_r, j_r + 1)]
+                        g0, g1 = pts_r[0], pts_r[-1]
+                        if (
+                            abs(g0[0] - round(g0[0])) < 1e-4
+                            and abs(g0[1] - round(g0[1])) < 1e-4
+                            and abs(g1[0] - round(g1[0])) < 1e-4
+                            and abs(g1[1] - round(g1[1])) < 1e-4
+                        ):
+                            hs_r = [rr.height_at(wx, wz, -1e-4) for wx, wz in pts_r]
+                            hs_r = [h - rr.base_z for h in hs_r if h is not None]
+                            max_h = max(hs_r) if hs_r else 0.0
+                            if max_h > 0.01:
+                                p0 = (int(round(g0[1])), int(round(g0[0])))
+                                p1 = (int(round(g1[1])), int(round(g1[0])))
+                                if p0 != p1:
+                                    edges_above.add((p0, p1) if p0 < p1 else (p1, p0))
+                    i_r = j_r
+
+    def _make_slab_above_checker():
+        al = level + 1
+        u16_g = lot.u16_grids or {}
+        r_g = lot.rot_grids or {}
+        li_a = al - lot.min_level
+
+        def _arr_lvl(d, k):
+            g = d.get(k)
+            return g[li_a] if (g is not None and 0 <= li_a < g.shape[0]) else None
+
+        l0_a = _arr_lvl(u16_g, "layer0")
+        l2_a = _arr_lvl(u16_g, "layer2")
+        r0_a = _arr_lvl(r_g, "layer0")
+        r2_a = _arr_lvl(r_g, "layer2")
+        if l0_a is None and l2_a is None:
+            return None
+
+        cache_al = _build_level_block_cache(lot, al)
+        pool_al = _build_level_block_cache(lot, al, kinds=(FOUNTAIN_KIND, POOL_KIND))
+        pool_cur_c = _build_level_block_cache(lot, level, kinds=(FOUNTAIN_KIND, POOL_KIND))
+        from .stairs import get_stair_cutout_cells
+        cut_al = get_stair_cutout_cells(lot, al)
+        trans_al = _transparent_roof_polys_for_level(lot, al)
+        arc_sectors_al = collect_arc_sectors_for_level(lot, (al, level))
+        arc_lunes_al = collect_arc_lunes_for_level(lot, (al, level)) if arc_sectors_al else ()
+
+        def _has_slab_at(px: float, py: float) -> bool:
+            gx, gz = int(math.floor(py)), int(math.floor(px))
+            if not (0 <= gx < lot.W and 0 <= gz < lot.H):
+                return False
+            if (gx, gz) in cut_al:
+                return False
+            x0, y0 = float(gz), float(gx)
+            best_q = min(
+                range(4),
+                key=lambda q: (_quarter_centroid(x0, y0, q)[0] - px) ** 2 + (_quarter_centroid(x0, y0, q)[1] - py) ** 2,
+            )
+            clipped_by_arc = False
+            in_arc_lune = False
+            if arc_sectors_al:
+                cell_arcs = [
+                    (sec, bb) for sec, bb in arc_sectors_al
+                    if (x0 + 1.0) > bb[0] + 1e-6 and x0 < bb[2] - 1e-6 and (y0 + 1.0) > bb[1] + 1e-6 and y0 < bb[3] - 1e-6
+                ]
+                if cell_arcs:
+                    clipped_by_arc = True
+                    cell_lunes = [
+                        lune for lune in arc_lunes_al
+                        if (x0 + 1.0) > lune[2][0] + 1e-6 and x0 < lune[2][2] - 1e-6 and (y0 + 1.0) > lune[2][1] + 1e-6 and y0 < lune[2][3] - 1e-6
+                    ]
+                    in_arc_lune = point_in_arc_lunes(px, py, cell_lunes) if cell_lunes else False
+            res = _resolve_floor_point(
+                lot, al, gx, gz, best_q, px, py,
+                l0_a, None, l2_a, r0_a, None, r2_a,
+                cache_al, cache, pool_al, pool_cur_c,
+                clipped_by_arc=clipped_by_arc,
+                in_arc_lune=in_arc_lune,
+                trans_roof_polys=trans_al,
+            )
+            return res is not None and res[0] != "ground_tile"
+
+        return _has_slab_at
+
+    has_slab_above = _make_slab_above_checker() if level >= 0 else None
 
     def _edge_covered(a, b, edge_set: set) -> bool:
         if not edge_set:
@@ -1160,7 +1361,40 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                 return False
         return True
 
+    def _seg_top_coverage(a, b, mx: float, my: float, nx: float, ny: float) -> Tuple[bool, bool]:
+        ddx = b[0] - a[0]
+        ddy = b[1] - a[1]
+        st = max(abs(ddx), abs(ddy))
+        if st >= 1 and (ddx == 0 or ddy == 0 or abs(ddx) == abs(ddy)):
+            ssx, ssy = ddx // st, ddy // st
+            left_cov = True
+            right_cov = True
+            for kk in range(st):
+                p0 = (a[0] + ssx * kk, a[1] + ssy * kk)
+                p1 = (a[0] + ssx * (kk + 1), a[1] + ssy * (kk + 1))
+                ek = (p0, p1) if p0 < p1 else (p1, p0)
+                if ek in edges_above:
+                    continue
+                if has_slab_above is None:
+                    return (False, False)
+                umx = 0.5 * (p0[0] + p1[0])
+                umy = 0.5 * (p0[1] + p1[1])
+                if not has_slab_above(umx + nx * 0.25, umy + ny * 0.25):
+                    left_cov = False
+                if not has_slab_above(umx - nx * 0.25, umy - ny * 0.25):
+                    right_cov = False
+            return (left_cov, right_cov)
+        if _edge_covered(a, b, edges_above):
+            return (True, True)
+        if has_slab_above is None:
+            return (False, False)
+        return (
+            has_slab_above(mx + nx * 0.25, my + ny * 0.25),
+            has_slab_above(mx - nx * 0.25, my - ny * 0.25),
+        )
+
     def _build_group(segs, md: MeshData, is_partition: bool, mat_key: tuple, curved_arcs=()):
+        top_md = top_caps_md if (not is_partition and level >= 0) else md
         node_dirs: Dict[Tuple[int, int], List[Tuple[int, Tuple[float, float]]]] = defaultdict(list)
         joint_entries: Dict[Tuple[int, int], List[Tuple[float, Tuple[float, float], float, float]]] = defaultdict(list)
 
@@ -1182,41 +1416,72 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
             node_dirs[p0_i].append((arc_idx, u0))
             node_dirs[p3_i].append((arc_idx, u3))
 
-        node_segs: Dict[Tuple[int, int], List[Tuple[int, Tuple[float, float], int, int]]] = defaultdict(list)
+        part_node_types: Dict[Tuple[int, int], List[Tuple[int, int, float]]] = defaultdict(list)
+        if is_partition:
+            for idx_p, wp in enumerate(segs):
+                st_p = int(getattr(wp, "style_inst", 0) or 0)
+                hp_p = float(wp.height_m) if wp.height_m is not None else 1.25
+                part_node_types[wp.a].append((idx_p, st_p, hp_p))
+                part_node_types[wp.b].append((idx_p, st_p, hp_p))
+
+        CORNER_HEIGHT_TOL = 0.01
+
+        def _seg_base_z(w) -> float:
+            ax_s, ay_s = float(w.a[0]), float(w.a[1])
+            bx_s, by_s = float(w.b[0]), float(w.b[1])
+            dx_s, dy_s = bx_s - ax_s, by_s - ay_s
+            ln_s = math.hypot(dx_s, dy_s)
+            if ln_s < 1e-6:
+                return 0.0
+            nx_s, ny_s = -dy_s / ln_s, dx_s / ln_s
+            mx_s, my_s = (ax_s + bx_s) * 0.5, (ay_s + by_s) * 0.5
+            bl_s = _find_block_at(mx_s + nx_s * 0.25, my_s + ny_s * 0.25, cache)
+            br_s = _find_block_at(mx_s - nx_s * 0.25, my_s - ny_s * 0.25, cache)
+            adj_s = [b for b in (bl_s, br_s) if b is not None]
+            if adj_s:
+                return max(float(b.base_z) for b in adj_s)
+            if level == 0:
+                return min(lot.terrain_z_at_bl(ax_s, ay_s), lot.terrain_z_at_bl(bx_s, by_s))
+            return lot.level_z(level) + (lot.below_z_offset if level < 0 else lot.above_z_offset)
+
+        seg_base_z: List[float] = []
+        node_segs: Dict[Tuple[int, int], List[Tuple[int, Tuple[int, int], float]]] = defaultdict(list)
         if not is_partition and catalogs is not None:
             for idx, w in enumerate(segs):
-                dx = float(w.b[0] - w.a[0])
-                dy = float(w.b[1] - w.a[1])
-                ln = math.hypot(dx, dy)
-                if ln < 1e-6:
+                bz_s = _seg_base_z(w)
+                seg_base_z.append(bz_s)
+                dx_i = int(w.b[0] - w.a[0])
+                dy_i = int(w.b[1] - w.a[1])
+                if dx_i == 0 and dy_i == 0:
                     continue
-                ux, uy = dx / ln, dy / ln
-                sa = int(getattr(w, "side_a", 0) or 0)
-                sb = int(getattr(w, "side_b", 0) or 0)
-                node_segs[w.a].append((idx, (ux, uy), sa, sb))
-                node_segs[w.b].append((idx, (-ux, -uy), sb, sa))
+                node_segs[w.a].append((idx, (dx_i, dy_i), math.atan2(dy_i, dx_i)))
+                node_segs[w.b].append((idx, (-dx_i, -dy_i), math.atan2(-dy_i, -dx_i)))
+            for lst in node_segs.values():
+                lst.sort(key=lambda item: item[2])
 
-        def _has_collinear_run(start_idx: int, start_node: Tuple[int, int], dir_vec: Tuple[float, float], face_is_left_from_start: bool, cwal_inst: int, extra_steps: int) -> bool:
+        def _has_collinear_run(start_idx: int, start_node: Tuple[int, int], dir_vec: Tuple[int, int], extra_steps: int) -> bool:
             if extra_steps <= 0:
                 return True
             cur_idx = start_idx
             cur_node = start_node
             dx_c, dy_c = dir_vec
+            z_cur = seg_base_z[cur_idx]
             for _ in range(extra_steps):
                 found = None
-                for n_idx, n_dir, n_left, n_right in node_segs.get(cur_node, ()):
+                for n_idx, (n_dx, n_dy), _ang in node_segs.get(cur_node, ()):
                     if n_idx == cur_idx:
                         continue
-                    if dx_c * n_dir[0] + dy_c * n_dir[1] > 0.99:
-                        n_cwal = n_left if face_is_left_from_start else n_right
-                        if n_cwal == cwal_inst:
-                            nw = segs[n_idx]
-                            next_node = nw.b if nw.a == cur_node else nw.a
-                            found = (n_idx, next_node, n_dir)
-                            break
+                    if (dx_c * n_dy - dy_c * n_dx == 0) and (dx_c * n_dx + dy_c * n_dy > 0):
+                        if abs(seg_base_z[n_idx] - z_cur) > CORNER_HEIGHT_TOL:
+                            continue
+                        nw = segs[n_idx]
+                        next_node = nw.b if nw.a == cur_node else nw.a
+                        found = (n_idx, next_node, (n_dx, n_dy))
+                        break
                 if found is None:
                     return False
                 cur_idx, cur_node, (dx_c, dy_c) = found
+                z_cur = seg_base_z[cur_idx]
             return True
 
         def _corner_mode_for_face(seg_idx: int, w, cwal_inst: int, is_left_face: bool) -> int:
@@ -1225,56 +1490,50 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
             cat = catalogs.get_cwal(cwal_inst)
             if cat is None or not cat.has_corners:
                 return 0
-            dx = float(w.b[0] - w.a[0])
-            dy = float(w.b[1] - w.a[1])
-            ln = math.hypot(dx, dy)
-            if ln < 0.5 or ln > 1.5:
+            if int(w.b[0] - w.a[0]) == 0 and int(w.b[1] - w.a[1]) == 0:
                 return 0
-            ux, uy = dx / ln, dy / ln
             right_node = w.a if is_left_face else w.b
             left_node = w.b if is_left_face else w.a
             ctype = cat.corner_type
             extra = max(0, int(cat.corner_min_run) - 1)
+            z_e = seg_base_z[seg_idx]
             for mode, corner_node, other_node in ((1, right_node, left_node), (2, left_node, right_node)):
-                if corner_node == w.a:
-                    d_e = (ux, uy)
-                    n_e = (-uy, ux) if is_left_face else (uy, -ux)
-                    face_left_from_corner = is_left_face
-                else:
-                    d_e = (-ux, -uy)
-                    n_e = (-uy, ux) if is_left_face else (uy, -ux)
-                    face_left_from_corner = not is_left_face
-                for nb_idx, d_n, nb_left, nb_right in node_segs.get(corner_node, ()):
+                lst = node_segs.get(corner_node)
+                if not lst or len(lst) < 2:
+                    continue
+                pos = -1
+                for i_l, item in enumerate(lst):
+                    if item[0] == seg_idx:
+                        pos = i_l
+                        break
+                if pos < 0:
+                    continue
+                _, (ex, ey), _ = lst[pos]
+                face_left_from_corner = is_left_face if (corner_node == w.a) else (not is_left_face)
+                nx_e, ny_e = (-ey, ex) if face_left_from_corner else (ey, -ex)
+                step = 1 if mode == 1 else -1
+                m_cnt = len(lst)
+                for k in range(1, min(m_cnt, 9)):
+                    nb_idx, (dnx, dny), _ = lst[(pos + step * k) % m_cnt]
                     if nb_idx == seg_idx:
-                        continue
-                    if abs(d_e[0] * d_n[0] + d_e[1] * d_n[1]) > 0.15:
-                        continue
-                    dot_ne_dn = n_e[0] * d_n[0] + n_e[1] * d_n[1]
-                    if dot_ne_dn < -0.5:
-                        if ctype not in (1, 3):
-                            continue
-                        is_outer = True
-                    elif dot_ne_dn > 0.5:
+                        break
+                    if abs(seg_base_z[nb_idx] - z_e) > CORNER_HEIGHT_TOL:
+                        break
+                    turn = nx_e * dnx + ny_e * dny
+                    if turn == 0:
+                        break
+                    if turn > 0:
                         if ctype not in (2, 3):
                             continue
-                        is_outer = False
                     else:
-                        continue
-                    n_nb_l = (-d_n[1], d_n[0])
-                    dot_l_de = n_nb_l[0] * d_e[0] + n_nb_l[1] * d_e[1]
-                    if is_outer:
-                        nb_face_is_left = dot_l_de < -0.5
-                    else:
-                        nb_face_is_left = dot_l_de > 0.5
-                    nb_cwal = nb_left if nb_face_is_left else nb_right
-                    if nb_cwal != cwal_inst:
-                        continue
+                        if ctype not in (1, 3):
+                            continue
                     if extra > 0:
-                        if not _has_collinear_run(seg_idx, other_node, d_e, face_left_from_corner, cwal_inst, extra):
+                        if not _has_collinear_run(seg_idx, other_node, (ex, ey), extra):
                             continue
                         nbw = segs[nb_idx]
                         nb_other = nbw.b if nbw.a == corner_node else nbw.a
-                        if not _has_collinear_run(nb_idx, nb_other, d_n, nb_face_is_left, cwal_inst, extra):
+                        if not _has_collinear_run(nb_idx, nb_other, (dnx, dny), extra):
                             continue
                     return mode
             return 0
@@ -1299,7 +1558,7 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                 base_z_edge = max(float(b.base_z) for b in adj)
                 if not is_partition and len(adj) == 1 and float(adj[0].floor_offset) > 1e-4:
                     out_side = getattr(w, "side_a", 0) if b_left is None else getattr(w, "side_b", 0)
-                    has_cwal_push = bool(catalogs is not None and out_side and (catalogs.get_cwal_be_flags(out_side) & 2))
+                    has_cwal_push = bool(catalogs is not None and out_side and (catalogs.get_cwal_flags(out_side) & 2))
                     if not has_cwal_push:
                         zb_a = zb_b = min(zb_a, float(adj[0].base_z))
                 only_fountain = all(b.kind == FOUNTAIN_KIND for b in adj)
@@ -1321,7 +1580,7 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                     zt_a = tz_a + h_val
                     zt_b = tz_b + h_val
                 else:
-                    bz = lot.level_z(level) + (lot.f_2d4 if level < 0 else lot.f_2d0)
+                    bz = lot.level_z(level) + (lot.below_z_offset if level < 0 else lot.above_z_offset)
                     zb_a = zb_b = bz
                     base_z_edge = bz
                     h_val = (float(w.height_m) if w.height_m is not None else 1.25) if is_partition else lvl_h
@@ -1330,16 +1589,31 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
             draw_top = True
             draw_bot = True
             if not is_partition:
-                has_wall_above = _edge_covered(w.a, w.b, edges_above)
                 has_wall_below = _edge_covered(w.a, w.b, edges_below)
-                if has_wall_above or level == -1 or _has_upper_slab_near_edge(lot, level, mx, my, nx, ny) or _has_roof_above_edge(lot, level, mx, my):
+                zt_a -= WALL_TOP_DROP
+                zt_b -= WALL_TOP_DROP
+                if level == -1:
                     zt_a -= BASEMENT_TOP_DROP
                     zt_b -= BASEMENT_TOP_DROP
                 if has_wall_below or level == 0:
                     draw_bot = False
 
-            others_a = [d for i, d in node_dirs[w.a] if i != idx]
-            others_b = [d for i, d in node_dirs[w.b] if i != idx]
+            if is_partition:
+                cur_st = int(getattr(w, "style_inst", 0) or 0)
+                cur_h = float(w.height_m) if w.height_m is not None else 1.25
+                diff_a = any(
+                    i_p != idx and (st_p != cur_st or abs(hp_p - cur_h) > 1.52588e-5)
+                    for i_p, st_p, hp_p in part_node_types[w.a]
+                )
+                diff_b = any(
+                    i_p != idx and (st_p != cur_st or abs(hp_p - cur_h) > 1.52588e-5)
+                    for i_p, st_p, hp_p in part_node_types[w.b]
+                )
+                others_a = [] if diff_a else [d for i, d in node_dirs[w.a] if i != idx]
+                others_b = [] if diff_b else [d for i, d in node_dirs[w.b] if i != idx]
+            else:
+                others_a = [d for i, d in node_dirs[w.a] if i != idx]
+                others_b = [d for i, d in node_dirs[w.b] if i != idx]
 
             p_al = _miter_offset(ax, ay, ux, uy, nx, ny, others_a, WALL_HALF_THICK, +1)
             p_ar = _miter_offset(ax, ay, ux, uy, nx, ny, others_a, WALL_HALF_THICK, -1)
@@ -1380,13 +1654,14 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
             else:
                 u_r_at_a, u_r_at_b = cwal_edge_u_range(ax, ay, bx, by)
             u_span = (u_b - u_a) if abs(u_b - u_a) > 1e-6 else 1.0
+            if not is_partition and level >= 0:
+                cov_l, cov_r = _seg_top_coverage(w.a, w.b, mx, my, nx, ny)
+                edge_top_l = top_caps_md if cov_l else top_caps_open_md
+                edge_top_r = top_caps_md if cov_r else top_caps_open_md
+                edge_top_md = edge_top_l if edge_top_l is edge_top_r else top_caps_open_md
+            else:
+                edge_top_l = edge_top_r = edge_top_md = top_md
             if holes_uv:
-                sp_holes = math.hypot(
-                    (p_bl[0] + p_br[0] - p_al[0] - p_ar[0]) * 0.5,
-                    (p_bl[1] + p_br[1] - p_al[1] - p_ar[1]) * 0.5,
-                )
-                if sp_holes <= 1e-6:
-                    sp_holes = u_span
                 build_wall_panel_with_cutouts(
                     md, p_al, p_ar, p_bl, p_br,
                     zb_a, zb_b, zt_a, zt_b,
@@ -1399,14 +1674,27 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                     mat_left=mk_l,
                     mat_right=mk_r,
                     uv_left_fn=(
-                        lambda u, z, bz=base_z_uv, th=wall_tag_h, su=su_l, sv=sv_l, ua=u_a, sp=sp_holes, u0=u_l_at_a, u1=u_l_at_b:
+                        lambda u, z, bz=base_z_uv, th=wall_tag_h, su=su_l, sv=sv_l, ua=u_a, sp=u_span, u0=u_l_at_a, u1=u_l_at_b:
                             wall_uv(u0 + ((u - ua) / sp) * (u1 - u0), z, bz, th, su, sv)
                     ),
                     uv_right_fn=(
-                        lambda u, z, bz=base_z_uv, th=wall_tag_h, su=su_r, sv=sv_r, ua=u_a, sp=sp_holes, u0=u_r_at_a, u1=u_r_at_b:
+                        lambda u, z, bz=base_z_uv, th=wall_tag_h, su=su_r, sv=sv_r, ua=u_a, sp=u_span, u0=u_r_at_a, u1=u_r_at_b:
                             wall_uv(u0 + ((u - ua) / sp) * (u1 - u0), z, bz, th, su, sv)
                     ),
+                    uv_left_cap_fn=(
+                        lambda u_raw, z, bz=base_z_uv, th=wall_tag_h, su=su_l, sv=sv_l:
+                            wall_uv(u_raw, z, bz, th, su, sv)
+                    ),
+                    uv_right_cap_fn=(
+                        lambda u_raw, z, bz=base_z_uv, th=wall_tag_h, su=su_r, sv=sv_r:
+                            wall_uv(u_raw, z, bz, th, su, sv)
+                    ),
                     u_world_offset=u_a,
+                    axis_a=(ax, ay),
+                    axis_b=(bx, by),
+                    top_md=edge_top_md,
+                    top_md_left=edge_top_l,
+                    top_md_right=edge_top_r,
                 )
             else:
                 uv_l = (
@@ -1421,6 +1709,32 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                     wall_uv(u_r_at_b, zt_b, base_z_uv, wall_tag_h, su_r, sv_r),
                     wall_uv(u_r_at_a, zt_a, base_z_uv, wall_tag_h, su_r, sv_r),
                 )
+                u_cap_mid = 1.0 - WALL_HALF_THICK
+                u_cap_out = 1.0
+                uv_ca_l = (
+                    wall_uv(u_cap_out, zb_a, base_z_uv, wall_tag_h, su_l, sv_l),
+                    wall_uv(u_cap_mid, zb_a, base_z_uv, wall_tag_h, su_l, sv_l),
+                    wall_uv(u_cap_mid, zt_a, base_z_uv, wall_tag_h, su_l, sv_l),
+                    wall_uv(u_cap_out, zt_a, base_z_uv, wall_tag_h, su_l, sv_l),
+                )
+                uv_ca_r = (
+                    wall_uv(u_cap_mid, zb_a, base_z_uv, wall_tag_h, su_r, sv_r),
+                    wall_uv(u_cap_out, zb_a, base_z_uv, wall_tag_h, su_r, sv_r),
+                    wall_uv(u_cap_out, zt_a, base_z_uv, wall_tag_h, su_r, sv_r),
+                    wall_uv(u_cap_mid, zt_a, base_z_uv, wall_tag_h, su_r, sv_r),
+                )
+                uv_cb_r = (
+                    wall_uv(u_cap_out, zb_b, base_z_uv, wall_tag_h, su_r, sv_r),
+                    wall_uv(u_cap_mid, zb_b, base_z_uv, wall_tag_h, su_r, sv_r),
+                    wall_uv(u_cap_mid, zt_b, base_z_uv, wall_tag_h, su_r, sv_r),
+                    wall_uv(u_cap_out, zt_b, base_z_uv, wall_tag_h, su_r, sv_r),
+                )
+                uv_cb_l = (
+                    wall_uv(u_cap_mid, zb_b, base_z_uv, wall_tag_h, su_l, sv_l),
+                    wall_uv(u_cap_out, zb_b, base_z_uv, wall_tag_h, su_l, sv_l),
+                    wall_uv(u_cap_out, zt_b, base_z_uv, wall_tag_h, su_l, sv_l),
+                    wall_uv(u_cap_mid, zt_b, base_z_uv, wall_tag_h, su_l, sv_l),
+                )
                 _add_wall_prism_miter(
                     md, p_al, p_ar, p_bl, p_br,
                     zb_a, zb_b, zt_a, zt_b,
@@ -1433,6 +1747,13 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                     mat_right=mk_r,
                     uv_left=uv_l,
                     uv_right=uv_r,
+                    uv_cap_a_left=uv_ca_l,
+                    uv_cap_a_right=uv_ca_r,
+                    uv_cap_b_left=uv_cb_l,
+                    uv_cap_b_right=uv_cb_r,
+                    top_md=edge_top_md,
+                    top_md_left=edge_top_l,
+                    top_md_right=edge_top_r,
                 )
 
             if len(others_a) >= 2:
@@ -1469,7 +1790,7 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                         out_side = arc_styles_zb.get("wall_a" if out_is_left else "wall_b", 0)
                     else:
                         out_side = arc_styles_zb.get("wall_b" if out_is_left else "wall_a", 0)
-                    has_cwal_push = bool(catalogs is not None and out_side and (catalogs.get_cwal_be_flags(out_side) & 2))
+                    has_cwal_push = bool(catalogs is not None and out_side and (catalogs.get_cwal_flags(out_side) & 2))
                     if not has_cwal_push:
                         zb = min(zb, float(adj[0].base_z))
                 only_fountain = all(b.kind == FOUNTAIN_KIND for b in adj)
@@ -1480,16 +1801,17 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                     base_z_edge = zb
                     zt = zb + lvl_h
                 else:
-                    zb = lot.level_z(level) + (lot.f_2d4 if level < 0 else lot.f_2d0)
+                    zb = lot.level_z(level) + (lot.below_z_offset if level < 0 else lot.above_z_offset)
                     base_z_edge = zb
                     zt = zb + (FOUNTAIN_BODY_H if arc.kind == FOUNTAIN_KIND else lvl_h)
 
             draw_top = True
             draw_bot = True
-            has_arc_above = uk_xy in arcs_above_keys
             has_arc_below = uk_xy in arcs_below_keys
-            if has_arc_above or level == -1 or _has_upper_slab_near_edge(lot, level, mid_pt[0], mid_pt[1], rnx, rny) or _has_roof_above_edge(lot, level, mid_pt[0], mid_pt[1]):
-                zt -= BASEMENT_TOP_DROP
+            if not is_partition:
+                zt -= WALL_TOP_DROP
+                if level == -1:
+                    zt -= BASEMENT_TOP_DROP
             if has_arc_below:
                 draw_bot = False
 
@@ -1536,6 +1858,9 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
             mk_r, su_r, sv_r = _cwal_mat(arc_styles.get("wall_b", 0), mat_key, wall_tag)
             u_arc_r0, u_arc_r1 = cwal_edge_u_range(arc_pts[0][0], arc_pts[0][1], arc_pts[-1][0], arc_pts[-1][1])
             u_arc_l0, u_arc_l1 = cwal_edge_u_range(arc_pts[-1][0], arc_pts[-1][1], arc_pts[0][0], arc_pts[0][1])
+            u_curved_cap_in = 1.0 - 2.0 * WALL_HALF_THICK
+            u_curved_cap_out = 1.0
+            has_arc_above = uk_xy in arcs_above_keys
             n_seg_arc = float(max(1, n_ap - 1))
             for k in range(n_ap - 1):
                 t0 = float(k) / n_seg_arc
@@ -1544,6 +1869,24 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                 u_r1 = u_arc_r0 + t1 * (u_arc_r1 - u_arc_r0)
                 u_l_at_k1 = u_arc_l0 + (1.0 - t1) * (u_arc_l1 - u_arc_l0)
                 u_l_at_k0 = u_arc_l0 + (1.0 - t0) * (u_arc_l1 - u_arc_l0)
+                cap_a_cur = (k == 0 and len(others_a) == 0)
+                cap_b_cur = (k == n_ap - 2 and len(others_b) == 0)
+                if not is_partition and level >= 0:
+                    smx = 0.5 * (arc_pts[k][0] + arc_pts[k + 1][0])
+                    smy = 0.5 * (arc_pts[k][1] + arc_pts[k + 1][1])
+                    snx, sny = seg_n[k]
+                    if has_arc_above:
+                        arc_cov_l = arc_cov_r = True
+                    elif has_slab_above is not None:
+                        arc_cov_l = has_slab_above(smx + snx * 0.25, smy + sny * 0.25)
+                        arc_cov_r = has_slab_above(smx - snx * 0.25, smy - sny * 0.25)
+                    else:
+                        arc_cov_l = arc_cov_r = False
+                    seg_top_l = top_caps_md if arc_cov_l else top_caps_open_md
+                    seg_top_r = top_caps_md if arc_cov_r else top_caps_open_md
+                    seg_top_md = seg_top_l if seg_top_l is seg_top_r else top_caps_open_md
+                else:
+                    seg_top_l = seg_top_r = seg_top_md = top_md
                 c_holes = (
                     project_cutouts_to_wall_panel(
                         openings_lvl,
@@ -1557,8 +1900,8 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                 )
                 if c_holes:
                     seg_l = math.hypot(
-                        (p_left[k + 1][0] + p_right[k + 1][0] - p_left[k][0] - p_right[k][0]) * 0.5,
-                        (p_left[k + 1][1] + p_right[k + 1][1] - p_left[k][1] - p_right[k][1]) * 0.5,
+                        arc_pts[k + 1][0] - arc_pts[k][0],
+                        arc_pts[k + 1][1] - arc_pts[k][1],
                     )
                     if seg_l <= 1e-6:
                         seg_l = 1.0
@@ -1567,8 +1910,8 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                         zb, zb, zt, zt,
                         holes_uv=c_holes,
                         mat_key=mat_key,
-                        cap_a=(k == 0 and len(others_a) == 0),
-                        cap_b=(k == n_ap - 2 and len(others_b) == 0),
+                        cap_a=cap_a_cur,
+                        cap_b=cap_b_cur,
                         draw_top=draw_top,
                         draw_bot=draw_bot,
                         mat_left=mk_l,
@@ -1579,6 +1922,21 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                         uv_right_fn=lambda u, z, sl=seg_l, u0=u_r0, u1=u_r1, bz=base_z_edge, th=wall_tag_h, su=su_r, sv=sv_r: wall_uv(
                             u0 + (u / sl) * (u1 - u0), z, bz, th, su, sv
                         ),
+                        uv_cap_a_full_fn=(
+                            lambda u_raw, z, bz=base_z_edge, th=wall_tag_h, su=su_r, sv=sv_r:
+                                wall_uv(u_raw, z, bz, th, su, sv)
+                        ) if cap_a_cur else None,
+                        mat_cap_a_full=mk_r if cap_a_cur else None,
+                        uv_cap_b_full_fn=(
+                            lambda u_raw, z, bz=base_z_edge, th=wall_tag_h, su=su_l, sv=sv_l:
+                                wall_uv(u_raw, z, bz, th, su, sv)
+                        ) if cap_b_cur else None,
+                        mat_cap_b_full=mk_l if cap_b_cur else None,
+                        axis_a=arc_pts[k],
+                        axis_b=arc_pts[k + 1],
+                        top_md=seg_top_md,
+                        top_md_left=seg_top_l,
+                        top_md_right=seg_top_r,
                     )
                 else:
                     uv_l = (
@@ -1593,18 +1951,37 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
                         wall_uv(u_r1, zt, base_z_edge, wall_tag_h, su_r, sv_r),
                         wall_uv(u_r0, zt, base_z_edge, wall_tag_h, su_r, sv_r),
                     )
+                    uv_ca_full = (
+                        wall_uv(u_curved_cap_in, zb, base_z_edge, wall_tag_h, su_r, sv_r),
+                        wall_uv(u_curved_cap_out, zb, base_z_edge, wall_tag_h, su_r, sv_r),
+                        wall_uv(u_curved_cap_out, zt, base_z_edge, wall_tag_h, su_r, sv_r),
+                        wall_uv(u_curved_cap_in, zt, base_z_edge, wall_tag_h, su_r, sv_r),
+                    ) if cap_a_cur else None
+                    uv_cb_full = (
+                        wall_uv(u_curved_cap_in, zb, base_z_edge, wall_tag_h, su_l, sv_l),
+                        wall_uv(u_curved_cap_out, zb, base_z_edge, wall_tag_h, su_l, sv_l),
+                        wall_uv(u_curved_cap_out, zt, base_z_edge, wall_tag_h, su_l, sv_l),
+                        wall_uv(u_curved_cap_in, zt, base_z_edge, wall_tag_h, su_l, sv_l),
+                    ) if cap_b_cur else None
                     _add_wall_prism_miter(
                         md, p_left[k], p_right[k], p_left[k + 1], p_right[k + 1],
                         zb, zb, zt, zt,
                         mat_key=mat_key,
-                        cap_a=(k == 0 and len(others_a) == 0),
-                        cap_b=(k == n_ap - 2 and len(others_b) == 0),
+                        cap_a=cap_a_cur,
+                        cap_b=cap_b_cur,
                         draw_top=draw_top,
                         draw_bot=draw_bot,
                         mat_left=mk_l,
                         mat_right=mk_r,
                         uv_left=uv_l,
                         uv_right=uv_r,
+                        uv_cap_a_full=uv_ca_full,
+                        uv_cap_b_full=uv_cb_full,
+                        mat_cap_a_full=mk_r if cap_a_cur else None,
+                        mat_cap_b_full=mk_l if cap_b_cur else None,
+                        top_md=seg_top_md,
+                        top_md_left=seg_top_l,
+                        top_md_right=seg_top_r,
                     )
 
             if len(others_a) >= 2:
@@ -1628,7 +2005,14 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
             for k in range(1, len(pts) - 1):
                 p1 = pts[k]
                 p2 = pts[k + 1]
-                md.add_face(
+                if not is_partition and level >= 0:
+                    cx = (p0[0] + p1[0] + p2[0]) / 3.0
+                    cy = (p0[1] + p1[1] + p2[1]) / 3.0
+                    tri_covered = has_slab_above is not None and has_slab_above(cx, cy)
+                    joint_top_md = top_caps_md if tri_covered else top_caps_open_md
+                else:
+                    joint_top_md = top_md
+                joint_top_md.add_face(
                     ((p0[0], p0[1], zt_cap), (p1[0], p1[1], zt_cap), (p2[0], p2[1], zt_cap)),
                     mat_key=mat_key,
                 )
@@ -1641,4 +2025,15 @@ def build_walls_and_partitions(lot, level: int, cut_openings: bool = True) -> Tu
     if segs_pool_wall or curved_pool:
         _build_group(segs_pool_wall, walls_md, is_partition=False, mat_key=("pool_walls",), curved_arcs=curved_pool)
     _build_group(segs_part, parts_md, is_partition=True, mat_key=("partitions",))
-    return walls_md, parts_md
+    cap_mat_key = ("wall_top_caps",)
+    if top_caps_md.faces:
+        top_caps_md.mat_keys = [cap_mat_key] * len(top_caps_md.faces)
+    if top_caps_open_md.faces:
+        top_caps_open_md.mat_keys = [cap_mat_key] * len(top_caps_open_md.faces)
+    if level >= 0 and top_caps_open_md.faces:
+        f_above = floors_above_md
+        if f_above is None and (level + 1) <= lot.max_level:
+            f_above, _ = build_floors_and_ceilings(lot, level + 1)
+        if f_above is not None and f_above.faces:
+            _split_top_caps_open_under_floors(top_caps_md, top_caps_open_md, f_above, cap_mat_key)
+    return walls_md, parts_md, top_caps_md, top_caps_open_md

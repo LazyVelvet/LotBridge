@@ -103,10 +103,39 @@ def storey_hidden(context, col):
     return lc.hide_viewport if lc else False
 
 
-def set_storey_hidden(context, col, hidden):
+def sync_wall_top_caps(context, lot_col=None):
+    lots = [lot_col] if lot_col is not None else lots_in_scene()
+    for lot in lots:
+        st = lot_storeys(lot)
+        if not st:
+            continue
+        lvl_hidden = {}
+        for lb, c in st:
+            try:
+                lvl_hidden[int(lb)] = storey_hidden(context, c)
+            except (TypeError, ValueError):
+                continue
+        for lb, c in st:
+            try:
+                lv = int(lb)
+            except (TypeError, ValueError):
+                continue
+            above_visible = (lv + 1) in lvl_hidden and not lvl_hidden[lv + 1]
+            for obj in c.objects:
+                if obj.get("sims4_cat") == "wall_top_caps":
+                    try:
+                        obj.hide_set(above_visible)
+                    except RuntimeError:
+                        pass
+                    obj.hide_viewport = above_visible
+
+
+def set_storey_hidden(context, col, hidden, _sync_caps=True):
     lc = find_layer_collection(context.view_layer.layer_collection, col)
     if lc:
         lc.hide_viewport = hidden
+    if _sync_caps:
+        sync_wall_top_caps(context)
 
 
 def lots_in_scene():
@@ -225,7 +254,8 @@ def step_storeys(context, direction):
         top = max(vis) if vis else 0
         top = max(0, min(len(st) - 1, top + direction))
         for i, (_, c) in enumerate(st):
-            set_storey_hidden(context, c, i > top)
+            set_storey_hidden(context, c, i > top, _sync_caps=False)
+        sync_wall_top_caps(context, lot)
 
 
 def create_outer_frame(width, depth, thickness, col):

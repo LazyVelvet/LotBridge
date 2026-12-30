@@ -216,7 +216,6 @@ def _write_sqlite_index(
 def build_index_cache(
     game_root: str,
     db_path: str,
-    skip_dirs: Iterable[str] = (),
     use_extra_dlc: bool = False,
     extra_dlc_dir: str = "",
     max_workers: int = 2,
@@ -235,7 +234,6 @@ def build_index_cache(
 
     pkg_list = collect_packages(
         game_root,
-        skip_dirs=skip_dirs,
         use_extra_dlc=use_extra_dlc,
         extra_dlc_dir=extra_dlc_dir,
     )
@@ -264,7 +262,6 @@ def build_index_cache(
         "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "seconds": str(dt),
         "game_root": game_root,
-        "skip_dirs": ",".join(s.strip() for s in skip_dirs if s and s.strip()),
         "use_extra_dlc": "1" if use_extra_dlc else "0",
         "extra_dlc_dir": extra_dlc_dir if use_extra_dlc else "",
         "pkg_total": str(len(pkg_list)),

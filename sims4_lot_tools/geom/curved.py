@@ -3,19 +3,19 @@
 import math
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from ..config import RNDP_SEGS_BY_RADIUS
+from ..config import CURVED_ARC_SEGS_BY_RADIUS
 from .mesh_data import clip_poly_by_halfplane, point_in_poly, poly_signed_area
 
 
-def rndp_n_segs(radius: float) -> int:
+def curved_arc_n_segs(radius: float) -> int:
     key = int(round(radius))
-    if key not in RNDP_SEGS_BY_RADIUS:
-        raise ValueError(f"Unknown RNDP arc radius: {radius} (allowed {sorted(RNDP_SEGS_BY_RADIUS)})")
-    return RNDP_SEGS_BY_RADIUS[key]
+    if key not in CURVED_ARC_SEGS_BY_RADIUS:
+        raise ValueError(f"Unknown curved arc radius: {radius} (allowed {sorted(CURVED_ARC_SEGS_BY_RADIUS)})")
+    return CURVED_ARC_SEGS_BY_RADIUS[key]
 
 
 def arc_sample_points(arc) -> List[Tuple[float, float]]:
-    nseg = rndp_n_segs(arc.radius)
+    nseg = curved_arc_n_segs(arc.radius)
     cx, cy = float(arc.center[0]), float(arc.center[1])
     r = float(arc.radius)
     a0, a1 = float(arc.ang0), float(arc.ang1)

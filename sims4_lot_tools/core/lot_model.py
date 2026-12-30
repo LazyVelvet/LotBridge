@@ -15,7 +15,7 @@ from ..config import (
     POOL_KIND,
     POOL_WALL_TYPE,
     REPLACE_WALL_TYPE,
-    RNDP_SEGS_BY_RADIUS,
+    CURVED_ARC_SEGS_BY_RADIUS,
     ROOF_WALL_TYPE,
 )
 from ..coords import grid_to_bl_int
@@ -95,8 +95,8 @@ class BlockModel:
     level: int
     kind: int                          # 0=room, 1=fence_chain, 2=fountain, 3=pool
     flags: int
-    b80: int
-    b81: int
+    has_floor: int
+    has_ceiling: int
     base_z: float
     floor_offset: float
     contours: List[BlockContour] = field(default_factory=list)
@@ -107,11 +107,11 @@ class BlockModel:
 
     @property
     def is_line(self) -> bool:
-        return self.kind == 0 and self.b80 == 0 and self.b81 == 0 and bool(self.contours) and len(self.contours[0].pts) == 2
+        return self.kind == 0 and self.has_floor == 0 and self.has_ceiling == 0 and bool(self.contours) and len(self.contours[0].pts) == 2
 
     @property
     def is_enclosed_room(self) -> bool:
-        return self.kind == 0 and self.b80 == 1 and self.b81 == 1 and bool(self.contours) and len(self.contours[0].pts) >= 3
+        return self.kind == 0 and self.has_floor == 1 and self.has_ceiling == 1 and bool(self.contours) and len(self.contours[0].pts) >= 3
 
     def top_z_for_water(self, wall_height: float) -> float:
         if self.kind == FOUNTAIN_KIND:
@@ -129,8 +129,8 @@ class LotModel:
     min_level: int
     max_level: int
     wall_heights: Dict[int, float]     # {level: height_m}
-    f_2d0: float
-    f_2d4: float
+    above_z_offset: float
+    below_z_offset: float
 
     walls: List[WallSegment] = field(default_factory=list)
     partitions: List[WallSegment] = field(default_factory=list)
@@ -179,7 +179,7 @@ class LotModel:
         if abs(bz) < 1000.0 and math.isfinite(bz):
             return bz
         lvl = int(g["pt_min"][2]) if g.get("pt_min") else 0
-        return self.level_z(lvl) + (self.f_2d4 if lvl < 0 else self.f_2d0)
+        return self.level_z(lvl) + (self.below_z_offset if lvl < 0 else self.above_z_offset)
 
     def terrain_z_at_bl(self, x_bl: float, y_bl: float) -> float:
         if self.heightmap is None:
@@ -296,7 +296,7 @@ def _extract_arcs_from_contour(blk_id: int, level: int, kind: int, pts: List[Tup
         cy = float(p0[1] + 2 * d2[1])
         rad = math.hypot(p0[0] - cx, p0[1] - cy)
         rad_key = int(round(rad))
-        if rad_key in RNDP_SEGS_BY_RADIUS and abs(rad - rad_key) <= 1e-4:
+        if rad_key in CURVED_ARC_SEGS_BY_RADIUS and abs(rad - rad_key) <= 1e-4:
             a0 = math.atan2(p0[1] - cy, p0[0] - cx)
             a1 = math.atan2(p3[1] - cy, p3[0] - cx)
             da = (a1 - a0 + math.pi) % (2.0 * math.pi) - math.pi
@@ -321,7 +321,7 @@ def parse_lot_model(
 
     lot_hdr = parse_lot_header(chunks[0x2081B4E6]) if 0x2081B4E6 in chunks else {
         "lot_ver": 9, "min_level": 0, "max_level": 0, "num_levels": 1,
-        "wall_heights": [DEFAULT_LEVEL_HEIGHT], "f_2d0": 0.0, "f_2d4": 0.0,
+        "wall_heights": [DEFAULT_LEVEL_HEIGHT], "above_z_offset": 0.0, "below_z_offset": 0.0,
     }
     min_level = lot_hdr["min_level"]
     max_level = lot_hdr["max_level"]
@@ -354,7 +354,7 @@ def parse_lot_model(
                     pool_contour_edge_keys.add(ek)
         blocks.append(BlockModel(
             id=rb["id"], level=rb["level"], kind=rb["kind"], flags=rb["flags"],
-            b80=rb["b80"], b81=rb["b81"],
+            has_floor=rb["has_floor"], has_ceiling=rb["has_ceiling"],
             base_z=float(rb["base_z"]), floor_offset=float(rb["floor_offset"]),
             contours=contours,
         ))
@@ -459,7 +459,7 @@ def parse_lot_model(
         bp_ver=bp_ver, W=W, H=H,
         min_level=min_level, max_level=max_level,
         wall_heights=wall_heights,
-        f_2d0=float(lot_hdr["f_2d0"]), f_2d4=float(lot_hdr["f_2d4"]),
+        above_z_offset=float(lot_hdr["above_z_offset"]), below_z_offset=float(lot_hdr["below_z_offset"]),
         walls=walls, partitions=partitions, spandrels=spandrels, fences=fences,
         pool_walls=pool_walls, roof_walls=roof_walls, replace_walls=replace_walls,
         blocks=blocks, arcs=all_arcs,

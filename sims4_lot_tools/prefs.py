@@ -10,7 +10,6 @@ from .config import (
     DEFAULT_MAX_CC_TEXTURE_SIZE,
     DEFAULT_MODS_ROOT,
     DEFAULT_SCAN_WORKERS,
-    DEFAULT_SKIP_DIRS,
     DEFAULT_USE_MODS,
 )
 from .core.pkg_reader import (
@@ -92,12 +91,6 @@ def max_cc_texture_size() -> int:
     return max(0, v)
 
 
-def skip_dirs():
-    p = get_prefs()
-    raw = p.skip_dirs if p else DEFAULT_SKIP_DIRS
-    return [s.strip() for s in str(raw).split(",") if s.strip()]
-
-
 def scan_workers() -> int:
     return DEFAULT_SCAN_WORKERS
 
@@ -125,11 +118,6 @@ class Sims4Prefs(bpy.types.AddonPreferences):
         subtype='DIR_PATH',
         default=DEFAULT_GAME_ROOT,
     )
-    skip_dirs: bpy.props.StringProperty(
-        name="Skip Game Subfolders",
-        description="Optional subfolder names inside the game folder to skip when scanning (comma-separated). Does not affect Mods.",
-        default=DEFAULT_SKIP_DIRS,
-    )
     cache_dir: bpy.props.StringProperty(
         name="Cache Folder",
         description="Folder for both game and CC index databases and cached textures (dds/ and dds_mods/)",
@@ -138,7 +126,7 @@ class Sims4Prefs(bpy.types.AddonPreferences):
     )
     show_advanced: bpy.props.BoolProperty(
         name="Advanced",
-        description="Show optional cache folders and game subfolder exclusions",
+        description="Show optional cache folder settings",
         default=False,
     )
     use_mods: bpy.props.BoolProperty(
@@ -230,7 +218,6 @@ class Sims4Prefs(bpy.types.AddonPreferences):
             col_a = adv.column(align=False)
             col_a.use_property_split = True
             col_a.use_property_decorate = False
-            col_a.prop(self, "skip_dirs")
             col_a.prop(self, "cache_dir")
 
         # Bottom action button: Scan Game & CC / Scan Game (disabled if Game Folder is missing)

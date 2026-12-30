@@ -225,7 +225,7 @@ def _fence_edge_heights(lot, level: int, a: Tuple[int, int], b: Tuple[int, int])
     for px, py in ((mx + nx, my + ny), (mx - nx, my - ny)):
         hit = None
         for blk in lot.blocks:
-            if blk.level != level or blk.kind != 0 or blk.b80 != 1:
+            if blk.level != level or blk.kind != 0 or blk.has_floor != 1:
                 continue
             if not blk.contours or len(blk.contours[0].pts) < 3:
                 continue
@@ -240,9 +240,9 @@ def _fence_edge_heights(lot, level: int, a: Tuple[int, int], b: Tuple[int, int])
         if blk is None:
             continue
         if both_sides:
-            hs.append(blk.base_z + blk.floor_offset)  # flags = 4
+            hs.append(blk.base_z + blk.floor_offset)
         else:
-            hs.append(blk.base_z + max(blk.floor_offset, 0.0))  # flags = 0xc
+            hs.append(blk.base_z + max(blk.floor_offset, 0.0))
     if hs:
         h = max(hs)
         return h, h
@@ -266,7 +266,7 @@ def _block_height_at_edge(lot, level: int, a: Tuple[int, int], b: Tuple[int, int
         wh = lot.wall_height(level)
         best: Optional[float] = None
         for blk in lot.blocks:
-            if blk.level != level or blk.kind != 0 or blk.b80 != 1:
+            if blk.level != level or blk.kind != 0 or blk.has_floor != 1:
                 continue
             if not blk.contours or len(blk.contours[0].pts) < 3:
                 continue
@@ -278,7 +278,7 @@ def _block_height_at_edge(lot, level: int, a: Tuple[int, int], b: Tuple[int, int
             return best
         above: Optional[float] = None
         for blk in lot.blocks:
-            if blk.level != level + 1 or blk.kind != 0 or blk.b80 != 1:
+            if blk.level != level + 1 or blk.kind != 0 or blk.has_floor != 1:
                 continue
             if not blk.contours or len(blk.contours[0].pts) < 3:
                 continue

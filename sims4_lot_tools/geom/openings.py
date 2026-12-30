@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
+from ..config import WALL_HALF_THICK
 from .exterior_3d import _add_ts4_mesh_quat, _is_diag_quat, _quat_y_angle
 from .mesh_data import (
     MeshData,
@@ -85,8 +86,6 @@ def build_openings_mesh_for_level(lot, level: int) -> Optional[MeshData]:
     return md if not md.is_empty() else None
 
 
-# =============================================================================
-# =============================================================================
 
 def _dedup_ring(pts: List[Tuple[float, float]], eps: float = 1e-5) -> List[Tuple[float, float]]:
     if not pts:
@@ -178,66 +177,30 @@ def _point_key(p: Tuple[float, float], scale: float = 1e4) -> Tuple[int, int]:
     return (int(round(p[0] * scale)), int(round(p[1] * scale)))
 
 
-def build_wall_panel_with_cutouts(
-    md: MeshData,
-    p_al: Tuple[float, float], p_ar: Tuple[float, float],
-    p_bl: Tuple[float, float], p_br: Tuple[float, float],
-    zb_a: float, zb_b: float, zt_a: float, zt_b: float,
+def _clip_and_triangulate_panel(
+    panel_len: float,
+    h_a: float,
+    h_b: float,
     holes_uv: List[List[Tuple[float, float]]],
-    mat_key: tuple,
-    cap_a: bool = True,
-    cap_b: bool = True,
-    draw_top: bool = True,
-    draw_bot: bool = True,
-    mat_left: Optional[tuple] = None,
-    mat_right: Optional[tuple] = None,
-    uv_left_fn=None,
-    uv_right_fn=None,
-    u_world_offset: float = 0.0,
-) -> int:
-    L = math.hypot((p_bl[0] + p_br[0] - p_al[0] - p_ar[0]) * 0.5, (p_bl[1] + p_br[1] - p_al[1] - p_ar[1]) * 0.5)
-    h_a = max(0.0, zt_a - zb_a)
-    h_b = max(0.0, zt_b - zb_b)
+    u_shift: float = 0.0,
+):
     H = max(h_a, h_b)
-    if L < 1e-6 or H < 1e-6:
-        return 0
-
     dh = h_b - h_a
-    L_top = math.hypot(L, dh)
-
-    def _v_top(u: float) -> float:
-        return h_a + dh * max(0.0, min(1.0, u / L))
-
-    def _to_front(u: float, v: float) -> Tuple[float, float, float]:
-        t = max(0.0, min(1.0, u / L))
-        x = p_al[0] + t * (p_bl[0] - p_al[0])
-        y = p_al[1] + t * (p_bl[1] - p_al[1])
-        zb = zb_a + t * (zb_b - zb_a)
-        z = zb + v
-        return (x, y, z)
-
-    def _to_back(u: float, v: float) -> Tuple[float, float, float]:
-        t = max(0.0, min(1.0, u / L))
-        x = p_ar[0] + t * (p_br[0] - p_ar[0])
-        y = p_ar[1] + t * (p_br[1] - p_ar[1])
-        zb = zb_a + t * (zb_b - zb_a)
-        z = zb + v
-        return (x, y, z)
-
+    L_top = math.hypot(panel_len, dh)
     eps = 1e-4
-    s_rb = L
-    s_rt = L + h_b
-    s_lt = L + h_b + L_top
+    s_rb = panel_len
+    s_rt = panel_len + h_b
+    s_lt = panel_len + h_b + L_top
     P = s_lt + h_a
 
     def _on_top_edge(p: Tuple[float, float]) -> bool:
-        return abs((p[1] - h_a) * L - dh * p[0]) / L_top <= eps
+        return abs((p[1] - h_a) * panel_len - dh * p[0]) / L_top <= eps
 
     def _on_panel_edge(p: Tuple[float, float]) -> bool:
         u, v = p
         if v <= eps:
             return True
-        if h_b > eps and u >= L - eps:
+        if h_b > eps and u >= panel_len - eps:
             return True
         if h_a > eps and u <= eps:
             return True
@@ -250,7 +213,7 @@ def build_wall_panel_with_cutouts(
             return "top"
         if h_a > eps and p0[0] <= eps and p1[0] <= eps:
             return "left"
-        if h_b > eps and p0[0] >= L - eps and p1[0] >= L - eps:
+        if h_b > eps and p0[0] >= panel_len - eps and p1[0] >= panel_len - eps:
             return "right"
         return None
 
@@ -259,20 +222,19 @@ def build_wall_panel_with_cutouts(
         if s <= s_rb:
             return (s, 0.0)
         if s <= s_rt:
-            return (L, s - s_rb)
+            return (panel_len, s - s_rb)
         if s <= s_lt:
             t = (s - s_rt) / L_top
-            return (L * (1.0 - t), h_b + (h_a - h_b) * t)
+            return (panel_len * (1.0 - t), h_b + (h_a - h_b) * t)
         return (0.0, h_a - (s - s_lt))
 
     def _top_s(u: float) -> float:
-        t = max(0.0, min(1.0, (L - u) / L))
+        t = max(0.0, min(1.0, (panel_len - u) / panel_len))
         return s_rt + t * L_top
 
     interior_holes: List[List[Tuple[float, float]]] = []
     chains: List[List[Tuple[float, float]]] = []
     perim_cuts: List[Tuple[float, float]] = []
-    jamb_edges: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
     bot_cuts: List[Tuple[float, float]] = []
     top_cuts: List[Tuple[float, float]] = []
     cap_a_cuts: List[Tuple[float, float]] = []
@@ -292,13 +254,13 @@ def build_wall_panel_with_cutouts(
     for raw_h in holes_uv:
         if len(raw_h) < 3:
             continue
-        cp = list(raw_h)
+        cp = [(u - u_shift, v) for u, v in raw_h] if abs(u_shift) > 1e-9 else list(raw_h)
         if poly_signed_area(cp) > 0:
             cp.reverse()
-        cp = clip_poly_by_halfplane(cp, 0.0, H, 0.0, 0.0)     # u >= 0
-        cp = clip_poly_by_halfplane(cp, L, 0.0, L, H)         # u <= L
-        cp = clip_poly_by_halfplane(cp, 0.0, 0.0, L, 0.0)     # v >= 0
-        cp = clip_poly_by_halfplane(cp, L, h_b, 0.0, h_a)     # v <= v_top(u)
+        cp = clip_poly_by_halfplane(cp, 0.0, H, 0.0, 0.0)           # u >= 0
+        cp = clip_poly_by_halfplane(cp, panel_len, 0.0, panel_len, H)  # u <= panel_len
+        cp = clip_poly_by_halfplane(cp, 0.0, 0.0, panel_len, 0.0)   # v >= 0
+        cp = clip_poly_by_halfplane(cp, panel_len, h_b, 0.0, h_a)   # v <= v_top(u)
         cp = _dedup_ring(cp, eps=1e-5)
         if len(cp) < 3 or abs(poly_signed_area(cp)) < 1e-5:
             continue
@@ -328,13 +290,8 @@ def build_wall_panel_with_cutouts(
                     cap_b_cuts.append((min(p0[1], p1[1]), max(p0[1], p1[1])))
                     _add_perim_cut(s_rb + p0[1], s_rb + p1[1])
                 continue
-            jamb_edges.append((p0, p1))
 
-        if not any(on_b):
-            interior_holes.append(cp)
-            continue
-
-        if not has_bnd_edge:
+        if not any(on_b) or not has_bnd_edge:
             interior_holes.append(cp)
             continue
 
@@ -356,7 +313,7 @@ def build_wall_panel_with_cutouts(
 
     outer_cycles: List[List[Tuple[float, float]]] = []
     if not chains and not perim_cuts:
-        base_ring = _dedup_ring([(0.0, 0.0), (L, 0.0), (L, h_b), (0.0, h_a)], eps=1e-5)
+        base_ring = _dedup_ring([(0.0, 0.0), (panel_len, 0.0), (panel_len, h_b), (0.0, h_a)], eps=1e-5)
         if len(base_ring) >= 3 and poly_signed_area(base_ring) > 1e-5:
             outer_cycles.append(base_ring)
     elif chains:
@@ -417,6 +374,7 @@ def build_wall_panel_with_cutouts(
                 outer_cycles.append(ring)
 
     from .mesh_data import point_in_poly
+    outer_results = []
     for outer in outer_cycles:
         my_holes = [h for h in interior_holes if point_in_poly(h[0][0], h[0][1], outer)]
         verts_2d, tris = triangulate_2d_with_holes(outer, my_holes)
@@ -427,62 +385,294 @@ def build_wall_panel_with_cutouts(
             x2, y2 = verts_2d[i2]
             if abs((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)) > 1e-8:
                 valid_tris.append((i0, i1, i2))
-        if not valid_tris:
-            continue
-        front_pts = [_to_front(u, v) for u, v in verts_2d]
-        back_pts = [_to_back(u, v) for u, v in verts_2d]
+        if valid_tris:
+            outer_results.append((verts_2d, valid_tris))
 
-        mk_l = mat_left if mat_left is not None else mat_key
-        mk_r = mat_right if mat_right is not None else mat_key
-        base_b = len(md.verts)
-        md.verts.extend(back_pts)
-        for i0, i1, i2 in valid_tris:
-            md.faces.append((base_b + i0, base_b + i1, base_b + i2))
-            md.mat_keys.append(mk_r)
-            if uv_right_fn is not None:
-                md.uvs.append([
-                    uv_right_fn(u_world_offset + verts_2d[i0][0], back_pts[i0][2]),
-                    uv_right_fn(u_world_offset + verts_2d[i1][0], back_pts[i1][2]),
-                    uv_right_fn(u_world_offset + verts_2d[i2][0], back_pts[i2][2]),
-                ])
-            else:
-                md.uvs.append([(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)])
+    return applied, outer_results, bot_cuts, top_cuts, cap_a_cuts, cap_b_cuts
 
-        base_f = len(md.verts)
-        md.verts.extend(front_pts)
-        for i0, i1, i2 in valid_tris:
-            md.faces.append((base_f + i0, base_f + i2, base_f + i1))
-            md.mat_keys.append(mk_l)
-            if uv_left_fn is not None:
-                md.uvs.append([
-                    uv_left_fn(u_world_offset + verts_2d[i0][0], front_pts[i0][2]),
-                    uv_left_fn(u_world_offset + verts_2d[i2][0], front_pts[i2][2]),
-                    uv_left_fn(u_world_offset + verts_2d[i1][0], front_pts[i1][2]),
-                ])
-            else:
-                md.uvs.append([(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)])
 
-    for p0, p1 in jamb_edges:
-        if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 1e-5:
-            continue
-        b0 = _to_back(p0[0], p0[1])
-        f0 = _to_front(p0[0], p0[1])
-        f1 = _to_front(p1[0], p1[1])
-        b1 = _to_back(p1[0], p1[1])
-        md.add_face((b0, f0, f1, b1), mat_key=mat_key)
+def build_wall_panel_with_cutouts(
+    md: MeshData,
+    p_al: Tuple[float, float], p_ar: Tuple[float, float],
+    p_bl: Tuple[float, float], p_br: Tuple[float, float],
+    zb_a: float, zb_b: float, zt_a: float, zt_b: float,
+    holes_uv: List[List[Tuple[float, float]]],
+    mat_key: tuple,
+    cap_a: bool = True,
+    cap_b: bool = True,
+    draw_top: bool = True,
+    draw_bot: bool = True,
+    mat_left: Optional[tuple] = None,
+    mat_right: Optional[tuple] = None,
+    uv_left_fn=None,
+    uv_right_fn=None,
+    uv_left_cap_fn=None,
+    uv_right_cap_fn=None,
+    uv_cap_a_full_fn=None,
+    uv_cap_b_full_fn=None,
+    mat_cap_a_full: Optional[tuple] = None,
+    mat_cap_b_full: Optional[tuple] = None,
+    u_world_offset: float = 0.0,
+    axis_a: Optional[Tuple[float, float]] = None,
+    axis_b: Optional[Tuple[float, float]] = None,
+    top_md: Optional[MeshData] = None,
+    top_md_left: Optional[MeshData] = None,
+    top_md_right: Optional[MeshData] = None,
+) -> int:
+    L = math.hypot((p_bl[0] + p_br[0] - p_al[0] - p_ar[0]) * 0.5, (p_bl[1] + p_br[1] - p_al[1] - p_ar[1]) * 0.5)
+    h_a = max(0.0, zt_a - zb_a)
+    h_b = max(0.0, zt_b - zb_b)
+    H = max(h_a, h_b)
+    if L < 1e-6 or H < 1e-6:
+        return 0
+
+    dh = h_b - h_a
+
+    def _v_top(u: float) -> float:
+        return h_a + dh * max(0.0, min(1.0, u / L))
+
+    def _to_front(u: float, v: float) -> Tuple[float, float, float]:
+        t = max(0.0, min(1.0, u / L))
+        x = p_al[0] + t * (p_bl[0] - p_al[0])
+        y = p_al[1] + t * (p_bl[1] - p_al[1])
+        zb = zb_a + t * (zb_b - zb_a)
+        return (x, y, zb + v)
+
+    def _to_back(u: float, v: float) -> Tuple[float, float, float]:
+        t = max(0.0, min(1.0, u / L))
+        x = p_ar[0] + t * (p_br[0] - p_ar[0])
+        y = p_ar[1] + t * (p_br[1] - p_ar[1])
+        zb = zb_a + t * (zb_b - zb_a)
+        return (x, y, zb + v)
+
+    mk_l = mat_left if mat_left is not None else mat_key
+    mk_r = mat_right if mat_right is not None else mat_key
+
+    use_axis = False
+    if axis_a is not None and axis_b is not None:
+        adx = axis_b[0] - axis_a[0]
+        ady = axis_b[1] - axis_a[1]
+        L_axis = math.hypot(adx, ady)
+        if L_axis > 1e-6:
+            wx, wy = adx / L_axis, ady / L_axis
+            u_al = (p_al[0] - axis_a[0]) * wx + (p_al[1] - axis_a[1]) * wy
+            u_bl = (p_bl[0] - axis_a[0]) * wx + (p_bl[1] - axis_a[1]) * wy
+            u_ar = (p_ar[0] - axis_a[0]) * wx + (p_ar[1] - axis_a[1]) * wy
+            u_br = (p_br[0] - axis_a[0]) * wx + (p_br[1] - axis_a[1]) * wy
+            span_l = u_bl - u_al
+            span_r = u_br - u_ar
+            if span_l > 1e-5 and span_r > 1e-5:
+                use_axis = True
+
+    if use_axis:
+        def _to_front_exact(u_loc: float, v: float) -> Tuple[float, float, float]:
+            t = max(0.0, min(1.0, u_loc / span_l))
+            x = p_al[0] + t * (p_bl[0] - p_al[0])
+            y = p_al[1] + t * (p_bl[1] - p_al[1])
+            zb = zb_a + t * (zb_b - zb_a)
+            return (x, y, zb + v)
+
+        def _to_back_exact(u_loc: float, v: float) -> Tuple[float, float, float]:
+            t = max(0.0, min(1.0, u_loc / span_r))
+            x = p_ar[0] + t * (p_br[0] - p_ar[0])
+            y = p_ar[1] + t * (p_br[1] - p_ar[1])
+            zb = zb_a + t * (zb_b - zb_a)
+            return (x, y, zb + v)
+
+        def _h_at_u(u_axis: float) -> float:
+            return h_a + dh * max(0.0, min(1.0, u_axis / L_axis))
+
+        h_al, h_bl = _h_at_u(u_al), _h_at_u(u_bl)
+        h_ar, h_br = _h_at_u(u_ar), _h_at_u(u_br)
+        app_l, out_l, bot_l, top_l, cap_a_cuts, _ = _clip_and_triangulate_panel(span_l, h_al, h_bl, holes_uv, u_shift=u_al)
+        app_r, out_r, bot_r, top_r, _, cap_b_cuts = _clip_and_triangulate_panel(span_r, h_ar, h_br, holes_uv, u_shift=u_ar)
+        applied = max(app_l, app_r)
+
+        for verts_2d, valid_tris in out_r:
+            back_pts = [_to_back_exact(u, v) for u, v in verts_2d]
+            base_b = len(md.verts)
+            md.verts.extend(back_pts)
+            for i0, i1, i2 in valid_tris:
+                md.faces.append((base_b + i0, base_b + i1, base_b + i2))
+                md.mat_keys.append(mk_r)
+                if uv_right_fn is not None:
+                    md.uvs.append([
+                        uv_right_fn(u_world_offset + u_ar + verts_2d[i0][0], back_pts[i0][2]),
+                        uv_right_fn(u_world_offset + u_ar + verts_2d[i1][0], back_pts[i1][2]),
+                        uv_right_fn(u_world_offset + u_ar + verts_2d[i2][0], back_pts[i2][2]),
+                    ])
+                else:
+                    md.uvs.append([(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)])
+
+        for verts_2d, valid_tris in out_l:
+            front_pts = [_to_front_exact(u, v) for u, v in verts_2d]
+            base_f = len(md.verts)
+            md.verts.extend(front_pts)
+            for i0, i1, i2 in valid_tris:
+                md.faces.append((base_f + i0, base_f + i2, base_f + i1))
+                md.mat_keys.append(mk_l)
+                if uv_left_fn is not None:
+                    md.uvs.append([
+                        uv_left_fn(u_world_offset + u_al + verts_2d[i0][0], front_pts[i0][2]),
+                        uv_left_fn(u_world_offset + u_al + verts_2d[i2][0], front_pts[i2][2]),
+                        uv_left_fn(u_world_offset + u_al + verts_2d[i1][0], front_pts[i1][2]),
+                    ])
+                else:
+                    md.uvs.append([(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)])
+
+        u_mid_start = 0.5 * (u_al + u_ar)
+        bot_cuts = [(a + u_al - u_mid_start, b + u_al - u_mid_start) for a, b in bot_l] + [
+            (a + u_ar - u_mid_start, b + u_ar - u_mid_start) for a, b in bot_r
+        ]
+        top_cuts = [(a + u_al - u_mid_start, b + u_al - u_mid_start) for a, b in top_l] + [
+            (a + u_ar - u_mid_start, b + u_ar - u_mid_start) for a, b in top_r
+        ]
+    else:
+        applied, outer_results, bot_cuts, top_cuts, cap_a_cuts, cap_b_cuts = _clip_and_triangulate_panel(
+            L, h_a, h_b, holes_uv, u_shift=0.0
+        )
+        for verts_2d, valid_tris in outer_results:
+            front_pts = [_to_front(u, v) for u, v in verts_2d]
+            back_pts = [_to_back(u, v) for u, v in verts_2d]
+
+            base_b = len(md.verts)
+            md.verts.extend(back_pts)
+            for i0, i1, i2 in valid_tris:
+                md.faces.append((base_b + i0, base_b + i1, base_b + i2))
+                md.mat_keys.append(mk_r)
+                if uv_right_fn is not None:
+                    md.uvs.append([
+                        uv_right_fn(u_world_offset + verts_2d[i0][0], back_pts[i0][2]),
+                        uv_right_fn(u_world_offset + verts_2d[i1][0], back_pts[i1][2]),
+                        uv_right_fn(u_world_offset + verts_2d[i2][0], back_pts[i2][2]),
+                    ])
+                else:
+                    md.uvs.append([(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)])
+
+            base_f = len(md.verts)
+            md.verts.extend(front_pts)
+            for i0, i1, i2 in valid_tris:
+                md.faces.append((base_f + i0, base_f + i2, base_f + i1))
+                md.mat_keys.append(mk_l)
+                if uv_left_fn is not None:
+                    md.uvs.append([
+                        uv_left_fn(u_world_offset + verts_2d[i0][0], front_pts[i0][2]),
+                        uv_left_fn(u_world_offset + verts_2d[i2][0], front_pts[i2][2]),
+                        uv_left_fn(u_world_offset + verts_2d[i1][0], front_pts[i1][2]),
+                    ])
+                else:
+                    md.uvs.append([(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)])
 
     if draw_top:
+        default_top = top_md if top_md is not None else md
+        t_left = top_md_left if top_md_left is not None else default_top
+        t_right = top_md_right if top_md_right is not None else default_top
+        split_top = t_left is not t_right
         for ua, ub in _subtract_intervals(0.0, L, top_cuts):
             va, vb = _v_top(ua), _v_top(ub)
-            md.add_face((_to_back(ua, va), _to_back(ub, vb), _to_front(ub, vb), _to_front(ua, va)), mat_key=mat_key)
+            pa_b, pb_b = _to_back(ua, va), _to_back(ub, vb)
+            pa_f, pb_f = _to_front(ua, va), _to_front(ub, vb)
+            if split_top:
+                ma = (0.5 * (pa_b[0] + pa_f[0]), 0.5 * (pa_b[1] + pa_f[1]), 0.5 * (pa_b[2] + pa_f[2]))
+                mb = (0.5 * (pb_b[0] + pb_f[0]), 0.5 * (pb_b[1] + pb_f[1]), 0.5 * (pb_b[2] + pb_f[2]))
+                t_right.add_face((pa_b, pb_b, mb, ma), mat_key=mat_key)
+                t_left.add_face((ma, mb, pb_f, pa_f), mat_key=mat_key)
+            else:
+                default_top.add_face((pa_b, pb_b, pb_f, pa_f), mat_key=mat_key)
     if draw_bot:
         for ua, ub in _subtract_intervals(0.0, L, bot_cuts):
             md.add_face((_to_front(ua, 0.0), _to_front(ub, 0.0), _to_back(ub, 0.0), _to_back(ua, 0.0)), mat_key=mat_key)
     if cap_a and h_a > 1e-5:
+        u_cap_mid = 1.0 - WALL_HALF_THICK
+        u_cap_in_full = 1.0 - 2.0 * WALL_HALF_THICK
+        u_cap_out = 1.0
         for va, vb in _subtract_intervals(0.0, h_a, cap_a_cuts):
-            md.add_face((_to_front(0.0, va), _to_back(0.0, va), _to_back(0.0, vb), _to_front(0.0, vb)), mat_key=mat_key)
+            fl = _to_front(0.0, va)
+            fr = _to_back(0.0, va)
+            tr = _to_back(0.0, vb)
+            tl = _to_front(0.0, vb)
+            za0, za1 = zb_a + va, zb_a + vb
+            if uv_cap_a_full_fn is not None:
+                md.add_face(
+                    (fl, fr, tr, tl),
+                    uv_pts=(
+                        uv_cap_a_full_fn(u_cap_in_full, za0),
+                        uv_cap_a_full_fn(u_cap_out, za0),
+                        uv_cap_a_full_fn(u_cap_out, za1),
+                        uv_cap_a_full_fn(u_cap_in_full, za1),
+                    ),
+                    mat_key=mat_cap_a_full if mat_cap_a_full is not None else mk_r,
+                )
+            elif uv_left_cap_fn is not None and uv_right_cap_fn is not None:
+                fm = (0.5 * (fl[0] + fr[0]), 0.5 * (fl[1] + fr[1]), fl[2])
+                tm = (0.5 * (tl[0] + tr[0]), 0.5 * (tl[1] + tr[1]), tl[2])
+                md.add_face(
+                    (fl, fm, tm, tl),
+                    uv_pts=(
+                        uv_left_cap_fn(u_cap_out, za0),
+                        uv_left_cap_fn(u_cap_mid, za0),
+                        uv_left_cap_fn(u_cap_mid, za1),
+                        uv_left_cap_fn(u_cap_out, za1),
+                    ),
+                    mat_key=mk_l,
+                )
+                md.add_face(
+                    (fm, fr, tr, tm),
+                    uv_pts=(
+                        uv_right_cap_fn(u_cap_mid, za0),
+                        uv_right_cap_fn(u_cap_out, za0),
+                        uv_right_cap_fn(u_cap_out, za1),
+                        uv_right_cap_fn(u_cap_mid, za1),
+                    ),
+                    mat_key=mk_r,
+                )
+            else:
+                md.add_face((fl, fr, tr, tl), mat_key=mat_key)
     if cap_b and h_b > 1e-5:
+        u_cap_mid = 1.0 - WALL_HALF_THICK
+        u_cap_in_full = 1.0 - 2.0 * WALL_HALF_THICK
+        u_cap_out = 1.0
         for va, vb in _subtract_intervals(0.0, h_b, cap_b_cuts):
-            md.add_face((_to_back(L, va), _to_front(L, va), _to_front(L, vb), _to_back(L, vb)), mat_key=mat_key)
+            fr = _to_back(L, va)
+            fl = _to_front(L, va)
+            tl = _to_front(L, vb)
+            tr = _to_back(L, vb)
+            zb0, zb1 = zb_b + va, zb_b + vb
+            if uv_cap_b_full_fn is not None:
+                md.add_face(
+                    (fr, fl, tl, tr),
+                    uv_pts=(
+                        uv_cap_b_full_fn(u_cap_in_full, zb0),
+                        uv_cap_b_full_fn(u_cap_out, zb0),
+                        uv_cap_b_full_fn(u_cap_out, zb1),
+                        uv_cap_b_full_fn(u_cap_in_full, zb1),
+                    ),
+                    mat_key=mat_cap_b_full if mat_cap_b_full is not None else mk_l,
+                )
+            elif uv_left_cap_fn is not None and uv_right_cap_fn is not None:
+                fm = (0.5 * (fl[0] + fr[0]), 0.5 * (fl[1] + fr[1]), fl[2])
+                tm = (0.5 * (tl[0] + tr[0]), 0.5 * (tl[1] + tr[1]), tl[2])
+                md.add_face(
+                    (fr, fm, tm, tr),
+                    uv_pts=(
+                        uv_right_cap_fn(u_cap_out, zb0),
+                        uv_right_cap_fn(u_cap_mid, zb0),
+                        uv_right_cap_fn(u_cap_mid, zb1),
+                        uv_right_cap_fn(u_cap_out, zb1),
+                    ),
+                    mat_key=mk_r,
+                )
+                md.add_face(
+                    (fm, fl, tl, tm),
+                    uv_pts=(
+                        uv_left_cap_fn(u_cap_mid, zb0),
+                        uv_left_cap_fn(u_cap_out, zb0),
+                        uv_left_cap_fn(u_cap_out, zb1),
+                        uv_left_cap_fn(u_cap_mid, zb1),
+                    ),
+                    mat_key=mk_l,
+                )
+            else:
+                md.add_face((fr, fl, tl, tr), mat_key=mat_key)
 
     return applied

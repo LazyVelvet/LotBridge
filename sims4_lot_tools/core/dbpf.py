@@ -38,11 +38,9 @@ def package_priority(rel_path: str, is_extra_dlc: bool = False) -> int:
 
 def collect_packages(
     game_root: str,
-    skip_dirs: Iterable[str] = (),
     use_extra_dlc: bool = False,
     extra_dlc_dir: str = "",
 ) -> List[Tuple[str, int, bool]]:
-    skip_set = {s.strip().lower() for s in skip_dirs if s and s.strip()}
     seen_norm: Set[str] = set()
     found: List[Tuple[str, int, bool]] = []
 
@@ -51,9 +49,6 @@ def collect_packages(
             return
         norm_root = os.path.normpath(root_dir)
         for cur, dirs, files in os.walk(norm_root):
-            cur_norm = os.path.normpath(cur)
-            if not is_extra and cur_norm == norm_root:
-                dirs[:] = [d for d in dirs if d.lower() not in skip_set]
             dirs[:] = [d for d in dirs if d.lower() not in _SKIP_TECH_DIRS]
             for fn in files:
                 low = fn.lower()

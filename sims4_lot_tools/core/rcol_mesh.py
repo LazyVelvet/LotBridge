@@ -48,6 +48,7 @@ FOLIAGE_VCOL_SHADERS = frozenset((
 ))
 
 PARAM_DIFFUSE_MAP = 0x6CC0FD85          # type=4, TGI (t=0x00B2D882)
+PARAM_MASKED_UV_MODE_DIFFUSE_MAP = 0x5C1F6596  # type=4, TGI (t=0x00B2D882, FloorTrim w=1 cap)
 PARAM_ROOF_TOP_MAP = 0xAB1ACA8D
 PARAM_ROOF_RIDGE_MAP = 0xB4584A5A
 PARAM_ROOF_UV_SCALE = 0x3E3F5D85
@@ -105,6 +106,8 @@ class MaterialInfo:
     uv_mode: int = 0
     ridge_inst: int = 0
     ridge_grp: int = 0
+    masked_diffuse_inst: int = 0
+    masked_diffuse_grp: int = 0
 
     def cache_key(self) -> tuple:
         return (
@@ -196,6 +199,8 @@ def _parse_matd_info(
     shader_hash = struct.unpack_from("<I", d, mpos + 0x0C)[0]
     diffuse_inst = 0
     diffuse_grp = 0
+    masked_diffuse_inst = 0
+    masked_diffuse_grp = 0
     roof_top_inst = 0
     roof_top_grp = 0
     roof_ridge_inst = 0
@@ -234,6 +239,18 @@ def _parse_matd_info(
                         if inst and (typ == 0 or typ == 0x00B2D882):
                             diffuse_inst = int(inst)
                             diffuse_grp = int(grp)
+                elif name_hash == PARAM_MASKED_UV_MODE_DIFFUSE_MAP and ptype == 4:
+                    if is_mtnf and doff + 4 <= mend:
+                        ref_u32 = struct.unpack_from("<I", d, doff)[0]
+                        inst, typ, grp = _resolve_tgi_ref(ref_u32, int_tgis, ext_tgis)
+                        if inst and (typ == 0 or typ == 0x00B2D882):
+                            masked_diffuse_inst = inst
+                            masked_diffuse_grp = grp
+                    elif not is_mtnf and doff + 16 <= mend:
+                        inst, typ, grp = struct.unpack_from("<QII", d, doff)
+                        if inst and (typ == 0 or typ == 0x00B2D882):
+                            masked_diffuse_inst = int(inst)
+                            masked_diffuse_grp = int(grp)
                 elif name_hash == PARAM_ROOF_TOP_MAP and ptype == 4:
                     if is_mtnf and doff + 4 <= mend:
                         ref_u32 = struct.unpack_from("<I", d, doff)[0]
@@ -299,7 +316,7 @@ def _parse_matd_info(
                     if doff + 4 <= mend:
                         val = struct.unpack_from("<f", d, doff)[0]
                         if np.isfinite(val):
-                            uv_mode = int(np.floor(float(val) + 1e-4)) & 0xFF
+                            uv_mode = int(np.floor(float(val) + 0.1)) & 0xFF
 
     if int(shader_hash) == FNV_ROOF:
         if roof_top_inst:
@@ -321,6 +338,8 @@ def _parse_matd_info(
         uv_mode=uv_mode,
         ridge_inst=roof_ridge_inst,
         ridge_grp=roof_ridge_grp,
+        masked_diffuse_inst=masked_diffuse_inst,
+        masked_diffuse_grp=masked_diffuse_grp,
     )
 
 

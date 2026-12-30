@@ -2,7 +2,7 @@
 bl_info = {
     "name": "LotBridge for The Sims 4",
     "author": "LazyVelvet",
-    "version": (0, 3, 0),
+    "version": (0, 4, 0),
     "blender": (3, 4, 0),
     "location": "View3D > Sidebar > LotBridge",
     "description": "Import The Sims 4 lots from .blueprint with CC/Mods support: architecture, curved walls, exterior, objects, vegetation, and DST/MATD textures",

@@ -6,10 +6,22 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ..config import ROOF_SLAB_THICK, ROOF_STYLE_FALLBACK, WALL_HALF_THICK
+from ..config import ROOF_SLAB_THICK, ROOF_STYLE_FALLBACK, WALL_HALF_THICK, WALL_TOP_DROP
 from ..coords import ts4_to_bl
 from .boxes import _quarter_centroid, _quarter_tri
-from .mesh_data import MeshData, cwal_edge_u_range, cwal_tag_for_height, s4_mat_key, wall_uv
+from .mesh_data import MeshData, cwal_edge_u_range, cwal_tag_for_height, s4_mat_key, s4_roof_mat_key, wall_uv
+
+
+_ROOF_ARC_STEP = 1.0
+_ROOF_ARC_LUT_PAD = 12.0
+_ROOF_UV_V_FLIP = 10.0
+_ROOF_UV_HALF = 0.5
+_ROOF_DIAG_SCALE = 1.4142135
+_ROOF_ATLAS_TRANSPARENT_UV = (0.5, 0.875)
+_ROOF_ATLAS_V_PAD = 1.0 / 512.0
+_ROOF_ATLAS_V_SPAN = 127.0 / 512.0
+_ROOF_ATLAS_U_PAD = 1.0 / 256.0
+_ROOF_ATLAS_U_SPAN = 127.0 / 256.0
 
 
 _TRIM_FLT_NEG_MAX = -3.40282347e+38
@@ -20,14 +32,15 @@ _TRIM_CELL_INT_EPS = 1.5258789e-05
 _TRIM_QUARTER_EPS = 0.001
 _TRIM_BASE_BAND_HI = 0.15
 _TRIM_BASE_BAND_LO = 0.01
+_TRIM_PUSHED_X_CLAMP = 0.05
+_TRIM_HEIGHT_SAMPLE_EPS = -0.15
+_TRIM_SLOPE_AXIS_MAX_X = 0.05
 _TRIM_SAMPLE_TS = (0.0, 0.25, 0.5, 0.75, 1.0)
 _TRIM_NEIGHBORS_8 = (
     (1, 0), (1, -1), (0, -1), (-1, -1), (-1, 0), (-1, 1), (0, 1), (1, 1),
 )
 
 
-# =============================================================================
-# =============================================================================
 
 @dataclass
 class ClosedRoom2D:
@@ -93,8 +106,6 @@ def _normalize_trim_profile(pts: List[Tuple[float, float, float]], y_lo: float =
     return [(p[0], (p[1] - y_base) * scale + y_lo) for p in pts]
 
 
-# =============================================================================
-# =============================================================================
 
 class PreparedRoof:
 
@@ -136,7 +147,7 @@ class PreparedRoof:
         self.mat_info = cats.get_roof_material(pat_inst) if (cats is not None and pat_inst) else None
         self.is_transparent = bool(cats.is_roof_transparent(pat_inst)) if cats is not None else False
         self.is_opaque = not self.is_transparent
-        self.roof_mat_key = s4_mat_key(
+        self.roof_mat_key = s4_roof_mat_key(
             self.mat_info,
             ("roof_glass",) if self.is_transparent else ("roofs",),
         )
@@ -269,29 +280,17 @@ class PreparedRoof:
 
         self.grid = arr
         self.peak_y = float(np.max(arr)) * self.height + self.base_z
-
-        self._arc_lut_y: Optional[np.ndarray] = None
-        self._arc_lut_s: Optional[np.ndarray] = None
-        if abs(self.curve) > 1e-4 or self.shift_c:
-            t_name = self.type_id
-            if t_name == 1:
-                w_prof = float(self.dy if self.rot in (0, 4) else self.dx)
-            elif t_name == 2:
-                w_prof = float(min(self.dx, self.dy))
-            elif t_name == 5:
-                w_prof = float(2 * (self.dy if self.rot in (0, 4) else self.dx))
-            else:
-                w_prof = float(min(self.dy, 2 * self.dx) if self.rot in (0, 4) else min(self.dx, 2 * self.dy))
-            u_min = float(min(0, -max(self.ovh)))
-            u_max = max(w_prof, u_min + 1.0)
-            n_lut = max(16, int(math.ceil((u_max - u_min) * 4.0)))
-            us_lut = np.linspace(u_min, u_max, n_lut + 1)
-            ys_lut = np.array([_profile_g(self.curve, self.handles, self.shift_c, float(u), w_prof) * self.height for u in us_lut], dtype=np.float64)
-            ds_lut = np.hypot(np.diff(us_lut) * 0.5, np.diff(ys_lut))
-            s_lut = np.concatenate(([0.0], np.cumsum(ds_lut)))
-            s_zero = float(np.interp(0.0, ys_lut, s_lut)) if (ys_lut[0] <= 0.0 <= ys_lut[-1]) else 0.0
-            self._arc_lut_y = ys_lut
-            self._arc_lut_s = s_lut - s_zero
+        self.mid_x = 0.5 * float(gw - 1)
+        self.mid_y = 0.5 * float(gh - 1)
+        if t == 1:
+            self.w_prof = float(self.dy if rot in (0, 4) else self.dx)
+        elif t == 2:
+            self.w_prof = float(min(self.dx, self.dy))
+        elif t == 5:
+            self.w_prof = float(2 * (self.dy if rot in (0, 4) else self.dx))
+        else:
+            self.w_prof = float(min(self.dy, 2 * self.dx) if rot in (0, 4) else min(self.dx, 2 * self.dy))
+        self._build_arc_lut(self.w_prof)
 
         corners = [
             self.grid_to_world(0, 0),
@@ -302,6 +301,152 @@ class PreparedRoof:
         xs = [c[0] for c in corners]
         zs = [c[1] for c in corners]
         self.bbox = (min(xs), max(xs), min(zs), max(zs))
+
+    def _build_arc_lut(self, w_prof: float):
+        n_w = max(0, int(round(w_prof)))
+        n_len = n_w + 25
+        lut = [0.0] * n_len
+        pitch2 = self.height * 2.0
+        prev_y = _profile_g(self.curve, self.handles, self.shift_c, -_ROOF_ARC_LUT_PAD, w_prof) * pitch2
+        for k in range(1, n_len):
+            u = float(k) - _ROOF_ARC_LUT_PAD
+            cur_y = _profile_g(self.curve, self.handles, self.shift_c, u, w_prof) * pitch2
+            dy = cur_y - prev_y
+            lut[k] = lut[k - 1] + math.sqrt(_ROOF_ARC_STEP * _ROOF_ARC_STEP + dy * dy)
+            prev_y = cur_y
+        self._arc_lut: List[float] = lut
+
+    def sample_arc_lut(self, s_idx: float) -> float:
+        lut = self._arc_lut
+        max_i = len(lut) - 1
+        if max_i <= 0:
+            return 0.0
+        if s_idx <= 0.0:
+            return lut[0]
+        if s_idx >= float(max_i):
+            return lut[max_i]
+        i0 = int(math.floor(s_idx))
+        i1 = min(max_i, i0 + 1)
+        frac = s_idx - float(i0)
+        return lut[i0] + (lut[i1] - lut[i0]) * frac
+
+    def uv_slope_params(self, cx_g: float, cy_g: float) -> Tuple[float, float, float, float, float, float, int]:
+        diag_scale = _ROOF_DIAG_SCALE if self.is_diag else 1.0
+        diag_flag = 1 if self.is_diag else 0
+        gw_m = float(self.grid_w - 1)
+        gh_m = float(self.grid_h - 1)
+        mx = self.mid_x
+        my = self.mid_y
+        t = self.type_id
+        rot = self.rot
+
+        if t == 1:
+            if rot in (0, 4):
+                x1, y1 = mx, (0.0 if cy_g <= my else gh_m)
+            else:
+                x1, y1 = (0.0 if cx_g <= mx else gw_m), my
+            return (mx, my, x1, y1, self.w_prof, diag_scale, diag_flag)
+
+        if t == 5:
+            if rot == 0:
+                return (mx, 0.0, mx, gh_m, self.w_prof, diag_scale, diag_flag)
+            if rot == 4:
+                return (mx, gh_m, mx, 0.0, self.w_prof, diag_scale, diag_flag)
+            if rot == 2:
+                return (0.0, my, gw_m, my, self.w_prof, diag_scale, diag_flag)
+            return (gw_m, my, 0.0, my, self.w_prof, diag_scale, diag_flag)
+
+        flt_max = 3.40282347e+38
+        d_left = cx_g
+        d_right = gw_m - cx_g
+        d_top = cy_g
+        d_bot = gh_m - cy_g
+        if t == 6:
+            if rot == 0:
+                d_right = flt_max
+            elif rot == 4:
+                d_left = flt_max
+            elif rot == 6:
+                d_bot = flt_max
+            elif rot == 2:
+                d_top = flt_max
+        min_x = min(d_left, d_right)
+        min_y = min(d_top, d_bot)
+        if min_x <= min_y:
+            if t == 6 and rot == 0:
+                x1 = 0.0
+            elif t == 6 and rot == 4:
+                x1 = gw_m
+            else:
+                x1 = 0.0 if d_left <= d_right else gw_m
+            return (mx, my, x1, my, self.w_prof, diag_scale, diag_flag)
+        if t == 6 and rot == 6:
+            y1 = 0.0
+        elif t == 6 and rot == 2:
+            y1 = gh_m
+        else:
+            y1 = 0.0 if d_top <= d_bot else gh_m
+        return (mx, my, mx, y1, self.w_prof, diag_scale, diag_flag)
+
+    def _is_ridge_node(self, ix: int, iy: int) -> bool:
+        t = self.type_id
+        if t not in (1, 2, 6):
+            return False
+        gw, gh = self.grid_w, self.grid_h
+        ov = self.ovh
+        ix0, ix1 = ov[0], gw - 1 - ov[2]
+        iy0, iy1 = ov[3], gh - 1 - ov[1]
+        if ix1 <= ix0 or iy1 <= iy0:
+            return False
+        rot = self.rot
+        if t == 1:
+            if rot in (0, 4):
+                return (iy * 2 == iy0 + iy1)
+            return (ix * 2 == ix0 + ix1)
+        if t == 2:
+            sx, sy = ix1 - ix0, iy1 - iy0
+            if sx >= sy:
+                half = sy
+                return (iy * 2 == iy0 + iy1) and ((ix - ix0) * 2 >= half) and ((ix1 - ix) * 2 >= half)
+            half = sx
+            return (ix * 2 == ix0 + ix1) and ((iy - iy0) * 2 >= half) and ((iy1 - iy) * 2 >= half)
+        if rot in (0, 4):
+            half_c = iy1 - iy0
+            if iy * 2 != iy0 + iy1:
+                return False
+            if rot == 0:
+                return (ix - ix0) * 2 >= half_c
+            return (ix1 - ix) * 2 >= half_c
+        half_c = ix1 - ix0
+        if ix * 2 != ix0 + ix1:
+            return False
+        if rot == 6:
+            return (iy - iy0) * 2 >= half_c
+        return (iy1 - iy) * 2 >= half_c
+
+    def _is_hip_node(self, ix: int, iy: int) -> bool:
+        t = self.type_id
+        if t not in (2, 6):
+            return False
+        ov = self.ovh
+        ix0, ix1 = ov[0], self.grid_w - 1 - ov[2]
+        iy0, iy1 = ov[3], self.grid_h - 1 - ov[1]
+        if ix1 <= ix0 or iy1 <= iy0:
+            return False
+        dx_l, dx_r = ix - ix0, ix1 - ix
+        dy_t, dy_b = iy - iy0, iy1 - iy
+        if t == 2:
+            u_x = min(dx_l, dx_r)
+            u_y = min(dy_t, dy_b)
+            return u_x == u_y and u_x <= min(ix1 - ix0, iy1 - iy0) // 2 + 1
+        rot = self.rot
+        if rot in (0, 4):
+            u_hip = dx_l if rot == 0 else dx_r
+            u_cross = min(dy_t, dy_b)
+            return u_hip == u_cross and u_hip >= 0
+        u_hip = dy_t if rot == 6 else dy_b
+        u_cross = min(dx_l, dx_r)
+        return u_hip == u_cross and u_hip >= 0
 
     def grid_to_world(self, ix: float, iy: float) -> Tuple[float, float]:
         gx = self.orig_x + ix * self.ux_step[0] + iy * self.vy_step[0]
@@ -386,8 +531,8 @@ class PreparedRoof:
         ov = self.ovh
         if t in (1, 5):
             if self.rot in (0, 4):
-                return ov[3] == 0 or ov[1] == 0
-            return ov[0] == 0 or ov[2] == 0
+                return ov[0] == 0 or ov[2] == 0
+            return ov[3] == 0 or ov[1] == 0
         if t == 2:
             return ov[0] == 0
         if t == 6:
@@ -400,15 +545,15 @@ class PreparedRoof:
         if self.type_id not in (1, 5) or not self.trim_profile:
             return 0
         if self.rot in (0, 4):
-            bit = 1
-            zero_ovh = (self.ovh[0] == 0 or self.ovh[2] == 0)
-        else:
             bit = 2
             zero_ovh = (self.ovh[3] == 0 or self.ovh[1] == 0)
+        else:
+            bit = 1
+            zero_ovh = (self.ovh[0] == 0 or self.ovh[2] == 0)
         if not zero_ovh:
             return 0
         xs = [p[0] for p in self.trim_profile]
-        if min(xs) < 0.0 and max(xs) <= 0.01:
+        if min(xs) < 0.0 and max(xs) <= _TRIM_SLOPE_AXIS_MAX_X:
             return bit
         return 0
 
@@ -426,8 +571,8 @@ class PreparedRoof:
             return False
         if t in (1, 5):
             if self.rot in (0, 4):
-                return iy == 0 or iy == self.grid_h - 1
-            return ix == 0 or ix == self.grid_w - 1
+                return ix == 0 or ix == self.grid_w - 1
+            return iy == 0 or iy == self.grid_h - 1
         if t == 6:
             if self.rot == 0:
                 return ix == self.grid_w - 1
@@ -556,8 +701,6 @@ class PreparedRoof:
         return dx * math.cos(theta) + dz * math.sin(theta)
 
 
-# =============================================================================
-# =============================================================================
 
 def _poly_area_2d(pts: List[Tuple[float, float]]) -> float:
     s = 0.0
@@ -742,8 +885,6 @@ def _cut_poly_by_rooms(poly: List[Tuple[float, float, float]], rooms: List[Close
     return active
 
 
-# =============================================================================
-# =============================================================================
 
 def _tri_hidden_by_others(roof: PreparedRoof, others: List[PreparedRoof], pts_xz: List[Tuple[float, float]], center_xz: Tuple[float, float]) -> bool:
     if not others:
@@ -827,8 +968,14 @@ def _edge_hidden_by_others_or_rooms(
         hB_s, hB_o = roof.height_at(pB[0], pB[1], -0.05), oth.height_at(pB[0], pB[1], -0.05)
         if hA_s is None or hA_o is None or hB_s is None or hB_o is None:
             continue
-        c_copl = int(abs(hA_s - hA_o) <= 0.05) + int(abs(hB_s - hB_o) <= 0.05)
-        c_below = int(hA_s + 0.001 <= hA_o) + int(hB_s + 0.001 <= hB_o)
+        same_lvl = (roof.level == oth.level)
+        c_copl = 0
+        c_below = 0
+        for hs, ho in ((hA_s, hA_o), (hB_s, hB_o)):
+            if abs(hs - ho) <= 0.05:
+                c_copl += 1
+            elif hs + 0.001 <= ho and (same_lvl or (oth.base_z <= hs and hs + roof.height < ho)):
+                c_below += 1
         if c_below == 2 and oth.is_opaque and (not oth.is_on_overhang(mx, mz)):
             return True
         if c_copl == 2:
@@ -840,16 +987,62 @@ def _edge_hidden_by_others_or_rooms(
     return False
 
 
-# =============================================================================
-# =============================================================================
 
-def _emit_poly_to_mesh(md: MeshData, poly: List[Tuple[float, float, float]], mat_key: tuple, flip: bool = False, uv_pts: Optional[List[Tuple[float, float]]] = None):
+def _roof_atlas_uv(code: int, flags: int, u_loc: float, v_loc: float) -> Tuple[float, float]:
+    if code == 100:
+        return _ROOF_ATLAS_TRANSPARENT_UV
+    col = code & 1
+    row = code >> 1
+    if flags & 2:
+        u_loc, v_loc = v_loc, u_loc
+    flip_v = (flags >> 2) & 1
+    flip_u = ((flags >> 2) ^ flags) & 1
+    if flip_v:
+        v_loc = 1.0 - v_loc
+    if flip_u:
+        u_loc = 1.0 - u_loc
+    u_a = max(0.0, min(1.0, u_loc))
+    u_b = 1.0 - u_a
+    v_a = max(0.0, min(1.0, v_loc))
+    v_b = 1.0 - v_a
+    out_u = col * 0.5 + u_b * _ROOF_ATLAS_U_PAD + u_a * _ROOF_ATLAS_U_SPAN
+    out_v = row * 0.25 + v_b * _ROOF_ATLAS_V_PAD + v_a * _ROOF_ATLAS_V_SPAN
+    return (out_u, out_v)
+
+
+def _emit_poly_to_mesh(
+    md: MeshData,
+    poly: List[Tuple[float, float, float]],
+    mat_key: tuple,
+    flip: bool = False,
+    uv_pts: Optional[List[Tuple[float, float]]] = None,
+    atlas_uv_pts: Optional[List[Tuple[float, float]]] = None,
+):
     if len(poly) < 3:
         return
     ordered = list(reversed(poly)) if flip else poly
     ordered_uv = (list(reversed(uv_pts)) if flip else uv_pts) if uv_pts is not None else None
+    ordered_auv = (list(reversed(atlas_uv_pts)) if flip else atlas_uv_pts) if atlas_uv_pts is not None else None
     pts = [ts4_to_bl(p[0], p[1], p[2]) for p in ordered]
+    p0 = pts[0]
+    nx_s = ny_s = nz_s = 0.0
+    for k_f in range(1, len(pts) - 1):
+        ux1, uy1, uz1 = pts[k_f][0] - p0[0], pts[k_f][1] - p0[1], pts[k_f][2] - p0[2]
+        ux2, uy2, uz2 = pts[k_f + 1][0] - p0[0], pts[k_f + 1][1] - p0[1], pts[k_f + 1][2] - p0[2]
+        nx_s += uy1 * uz2 - uz1 * uy2
+        ny_s += uz1 * ux2 - ux1 * uz2
+        nz_s += ux1 * uy2 - uy1 * ux2
+    if nx_s * nx_s + ny_s * ny_s + nz_s * nz_s <= 1e-16:
+        return
+    prev_faces = len(md.faces)
     md.add_face(pts, uv_pts=ordered_uv, mat_key=mat_key)
+    if ordered_auv is not None:
+        if len(md.atlas_uvs) < prev_faces:
+            for f in md.faces[:prev_faces]:
+                md.atlas_uvs.append([_ROOF_ATLAS_TRANSPARENT_UV] * len(f))
+        md.atlas_uvs.append(list(ordered_auv))
+    elif md.atlas_uvs:
+        md.atlas_uvs.append([_ROOF_ATLAS_TRANSPARENT_UV] * len(pts))
 
 
 def _compute_roof_poly_uvs(
@@ -861,71 +1054,52 @@ def _compute_roof_poly_uvs(
     base_y_ref: Optional[float] = None,
     v_override: Optional[List[float]] = None,
 ) -> List[Tuple[float, float]]:
-    if len(poly) < 3:
-        return [(0.0, 0.0)] * len(poly)
-    su, sv = (0.5, 0.5)
-    if roof.mat_info is not None:
-        du, dv = roof.mat_info.diffuse_uv_scale
-        if abs(du) > 1e-6:
-            su = float(du)
-        if abs(dv) > 1e-6:
-            sv = float(dv)
+    n_pts = len(poly)
+    if n_pts < 3:
+        return [(0.0, 0.0)] * n_pts
 
     if u_hat is not None and v_hat is not None:
         ux, uz = u_hat
         vx, vz = v_hat
         vs = v_slope_scale if v_slope_scale is not None else 1.0
         cx, cz = roof.cx, roof.cz
-        if v_override is not None and len(v_override) == len(poly):
+        if v_override is not None and len(v_override) == n_pts:
             return [
-                (((p[0] - cx) * ux + (p[2] - cz) * uz) * su, float(v_override[i]) * sv)
+                (
+                    (p[0] - cx) * ux + (p[2] - cz) * uz,
+                    _ROOF_UV_V_FLIP - float(v_override[i]),
+                )
                 for i, p in enumerate(poly)
             ]
         return [
             (
-                ((p[0] - cx) * ux + (p[2] - cz) * uz) * su,
-                ((p[0] - cx) * vx + (p[2] - cz) * vz) * vs * sv,
+                (p[0] - cx) * ux + (p[2] - cz) * uz,
+                _ROOF_UV_V_FLIP - ((p[0] - cx) * vx + (p[2] - cz) * vz) * vs,
             )
             for p in poly
         ]
 
-    p0, p1, p2 = poly[0], poly[1], poly[2]
-    e1x, e1y, e1z = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-    e2x, e2y, e2z = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
-    nx = e1y * e2z - e1z * e2y
-    ny = e1z * e2x - e1x * e2z
-    nz = e1x * e2y - e1y * e2x
-    if ny < 0.0:
-        nx, ny, nz = -nx, -ny, -nz
-    if abs(ny) < 1e-5:
-        return [(p[0] * su, p[1] * sv) for p in poly]
-    grad_x = -nx / ny
-    grad_z = -nz / ny
-    g_len = math.hypot(grad_x, grad_z)
-    if g_len < 1e-4:
-        return [(p[0] * su, p[2] * sv) for p in poly]
-    ux = -grad_z / g_len
-    uz = grad_x / g_len
-    y_ref = roof.base_z if base_y_ref is None else base_y_ref
-    if (abs(roof.curve) > 1e-4 or roof.shift_c) and getattr(roof, "_arc_lut_y", None) is not None:
-        lut_y = roof._arc_lut_y
-        lut_s = roof._arc_lut_s
-        return [
-            (
-                (p[0] * ux + p[2] * uz) * su,
-                float(np.interp(p[1] - y_ref, lut_y, lut_s)) * sv,
-            )
-            for p in poly
-        ]
-    # dy/ds = g_len / hypot(1, g_len) => s = (y - y_ref) * hypot(1, g_len) / g_len
-    s_scale = math.hypot(1.0, g_len) / g_len
-    return [
-        (
-            (p[0] * ux + p[2] * uz) * su,
-            (p[1] - y_ref) * s_scale * sv,
-        )
-        for p in poly
-    ]
+    cx_g = sum(roof.world_to_grid(p[0], p[2])[0] for p in poly) / float(n_pts)
+    cy_g = sum(roof.world_to_grid(p[0], p[2])[1] for p in poly) / float(n_pts)
+    x0, y0, x1, y1, w_prof, diag_scale, _diag_flag = roof.uv_slope_params(cx_g, cy_g)
+    dx = x1 - x0
+    dy = y1 - y0
+    d_len = math.hypot(dx, dy)
+    if d_len < 1e-6:
+        return [(0.0, 0.0)] * n_pts
+    vx, vy = dx / d_len, dy / d_len
+    ux, uy = -vy, vx
+    out: List[Tuple[float, float]] = []
+    for p in poly:
+        gx_p, gy_p = roof.world_to_grid(p[0], p[2])
+        rx = gx_p - x0
+        ry = gy_p - y0
+        u_raw = (rx * ux + ry * uy) * diag_scale
+        s_along = rx * vx + ry * vy
+        arc_s = roof.sample_arc_lut(w_prof - s_along + _ROOF_ARC_LUT_PAD)
+        v_raw = _ROOF_UV_V_FLIP - arc_s
+        out.append((u_raw * _ROOF_UV_HALF, v_raw * _ROOF_UV_HALF))
+    return out
 
 
 def _build_grid_roof_surfaces(
@@ -951,22 +1125,59 @@ def _build_grid_roof_surfaces(
 
             parity = ((ix - roof.ovh[0]) + (iy - roof.ovh[3])) & 1
             if parity == 0:
-                tris = ((p00, p01, p11), (p00, p11, p10))
+                tris = (
+                    ((p00, p01, p11), ((ix, iy), (ix, iy + 1), (ix + 1, iy + 1))),
+                    ((p00, p11, p10), ((ix, iy), (ix + 1, iy + 1), (ix + 1, iy))),
+                )
             else:
-                tris = ((p00, p01, p10), (p10, p01, p11))
-            for tri in tris:
+                tris = (
+                    ((p00, p01, p10), ((ix, iy), (ix, iy + 1), (ix + 1, iy))),
+                    ((p10, p01, p11), ((ix + 1, iy), (ix, iy + 1), (ix + 1, iy + 1))),
+                )
+            for tri, gcoords in tris:
                 pts_xz = [(tri[0][0], tri[0][2]), (tri[1][0], tri[1][2]), (tri[2][0], tri[2][2])]
                 c_xz = ((pts_xz[0][0] + pts_xz[1][0] + pts_xz[2][0]) / 3.0, (pts_xz[0][1] + pts_xz[1][1] + pts_xz[2][1]) / 3.0)
                 if _tri_hidden_by_others(roof, others, pts_xz, c_xz):
                     continue
+                c_r = sum(1 for gx_v, gy_v in gcoords if roof._is_ridge_node(gx_v, gy_v))
+                c_h = sum(1 for gx_v, gy_v in gcoords if roof._is_hip_node(gx_v, gy_v))
+                cg_x = (gcoords[0][0] + gcoords[1][0] + gcoords[2][0]) / 3.0
+                cg_y = (gcoords[0][1] + gcoords[1][1] + gcoords[2][1]) / 3.0
+                px0, py0, px1, py1 = roof.uv_slope_params(cg_x, cg_y)[:4]
+                pdx = px0 - px1
+                pdy = py0 - py1
+                bit1 = 2 if abs(pdy) < abs(pdx) else 0
+                bit2 = 4 if ((pdx if bit1 else pdy) > 0.0) else 0
+                t_flags = (parity & 1) | bit1 | bit2
+                if c_r < c_h:
+                    tri_code = 1 if c_h > 1 else 0
+                elif c_r == 0:
+                    tri_code = 100
+                else:
+                    tri_code = 3 if c_h != 0 else 2
+                if tri_code in (0, 3):
+                    t_flags ^= 1
+
                 tri_top = [(p[0], p[1] + ROOF_SLAB_THICK, p[2]) for p in tri]
                 tri_bot = list(tri)
                 for pc in _cut_poly_by_rooms(tri_top, rooms, roof_max_y):
                     uv_pc = _compute_roof_poly_uvs(roof, pc, base_y_ref=roof.base_z + ROOF_SLAB_THICK)
-                    _emit_poly_to_mesh(md, pc, mat_key, flip=False, uv_pts=uv_pc)
+                    if tri_code == 100:
+                        auv_pc = [_ROOF_ATLAS_TRANSPARENT_UV] * len(pc)
+                    else:
+                        auv_pc = [
+                            _roof_atlas_uv(
+                                tri_code,
+                                t_flags,
+                                roof.world_to_grid(pt[0], pt[2])[0] - float(ix),
+                                roof.world_to_grid(pt[0], pt[2])[1] - float(iy),
+                            )
+                            for pt in pc
+                        ]
+                    _emit_poly_to_mesh(md, pc, mat_key, flip=False, uv_pts=uv_pc, atlas_uv_pts=auv_pc)
                 for pc in _cut_poly_by_rooms(tri_bot, rooms, roof_max_y):
                     uv_pc = _compute_roof_poly_uvs(roof, pc, base_y_ref=roof.base_z)
-                    _emit_poly_to_mesh(md, pc, bot_mat_key, flip=True, uv_pts=uv_pc)
+                    _emit_poly_to_mesh(md, pc, bot_mat_key, flip=True, uv_pts=uv_pc, atlas_uv_pts=[_ROOF_ATLAS_TRANSPARENT_UV] * len(pc))
 
 
 def _build_poly_roof_surfaces(
@@ -1076,7 +1287,7 @@ def _outer_contour_ring_3d(roof: PreparedRoof) -> List[Tuple[float, float, float
 
     ring: List[Tuple[float, float, float]] = []
     for gx, gz in pts_xz:
-        y = roof.height_at(gx, gz, -0.05)
+        y = roof.height_at(gx, gz, _TRIM_HEIGHT_SAMPLE_EPS)
         if y is None:
             y = roof.base_z
         ring.append((gx, y, gz))
@@ -1329,8 +1540,45 @@ def _level_bounds(lot) -> List[Tuple[float, int]]:
     return bounds
 
 
-def _level_at_height(y: float, lvl_bounds: List[Tuple[float, int]]) -> int:
+def _level_at_height(
+    y: float,
+    lvl_bounds: List[Tuple[float, int]],
+    gx: Optional[float] = None,
+    gz: Optional[float] = None,
+    lot=None,
+    blocks_by_lvl: Optional[Dict[int, List[ClosedRoom2D]]] = None,
+) -> int:
     y_q = y + _TRIM_LEVEL_HEIGHT_BIAS
+    if lot is not None and blocks_by_lvl is not None and gx is not None and gz is not None:
+        cx, cz = int(round(gx)), int(round(gz))
+        f0 = _block_max_floor_at_cell(cx, cz, 0, blocks_by_lvl)
+        if f0 is None:
+            f0 = float(lot.terrain_z_at_bl(float(gz), float(gx)))
+        if y_q + 0.001 <= f0:
+            init_lvl = -1 if int(lot.min_level) < 0 else 0
+            entries: List[Tuple[float, int]] = [(f0, init_lvl)]
+            for lv in range(-1, int(lot.min_level) - 1, -1):
+                fv = _block_max_floor_at_cell(cx, cz, lv, blocks_by_lvl)
+                if fv is None:
+                    fv = _block_max_ceil_at_cell(cx, cz, lv - 1, blocks_by_lvl)
+                if fv is not None:
+                    entries.append((fv, lv))
+        else:
+            entries = [(f0, 0)]
+            for lv in range(1, int(lot.max_level) + 1):
+                fv = _block_max_floor_at_cell(cx, cz, lv, blocks_by_lvl)
+                if fv is None:
+                    fv = _block_max_ceil_at_cell(cx, cz, lv - 1, blocks_by_lvl)
+                if fv is not None:
+                    entries.append((fv, lv))
+        entries.sort(key=lambda t: t[0])
+        chosen = entries[0][1]
+        for fy, k in entries:
+            if fy <= y_q:
+                chosen = k
+            else:
+                break
+        return chosen
     chosen = lvl_bounds[0][1]
     for lz, k in lvl_bounds:
         if lz <= y_q:
@@ -1345,6 +1593,7 @@ def _block_max_floor_at_cell(
     cz: int,
     lvl: int,
     blocks_by_lvl: Dict[int, List[ClosedRoom2D]],
+    use_ceil: bool = False,
 ) -> Optional[float]:
     lvl_blocks = blocks_by_lvl.get(lvl)
     if not lvl_blocks:
@@ -1362,9 +1611,19 @@ def _block_max_floor_at_cell(
                 for blk in lvl_blocks:
                     if blk.xmin <= qcx <= blk.xmax and blk.zmin <= qcz <= blk.zmax:
                         if _point_in_poly_2d(qcx, qcz, blk.poly):
-                            if best is None or blk.floor_y > best:
-                                best = blk.floor_y
+                            val = blk.ceil_y if use_ceil else blk.floor_y
+                            if best is None or val > best:
+                                best = val
     return best
+
+
+def _block_max_ceil_at_cell(
+    cx: int,
+    cz: int,
+    lvl: int,
+    blocks_by_lvl: Dict[int, List[ClosedRoom2D]],
+) -> Optional[float]:
+    return _block_max_floor_at_cell(cx, cz, lvl, blocks_by_lvl, use_ceil=True)
 
 
 def _floor_height_at_level(
@@ -1462,7 +1721,7 @@ def _roof_trim_edge_flag(
         yi = hv if hv is not None else py
         y_end.append(yi)
         for j, off in enumerate(_TRIM_ROOM_Y_OFFS):
-            lvls[j][i] = _level_at_height(yi + off, lvl_bounds)
+            lvls[j][i] = _level_at_height(yi + off, lvl_bounds, gx=px, gz=pz, lot=lot, blocks_by_lvl=blocks_by_lvl)
 
     same0 = lvls[0][0] == lvls[1][0]
     same1 = lvls[0][1] == lvls[1][1]
@@ -1473,8 +1732,8 @@ def _roof_trim_edge_flag(
         if hv is None:
             hv = 0.5 * (y_end[0] + y_end[1])
         return (
-            _level_at_height(hv + _TRIM_ROOM_Y_OFFS[0], lvl_bounds),
-            _level_at_height(hv + _TRIM_ROOM_Y_OFFS[1], lvl_bounds),
+            _level_at_height(hv + _TRIM_ROOM_Y_OFFS[0], lvl_bounds, gx=tx, gz=tz, lot=lot, blocks_by_lvl=blocks_by_lvl),
+            _level_at_height(hv + _TRIM_ROOM_Y_OFFS[1], lvl_bounds, gx=tx, gz=tz, lot=lot, blocks_by_lvl=blocks_by_lvl),
         )
 
     if all_same:
@@ -1518,10 +1777,11 @@ def _roof_trim_edge_flag(
     if hit_cnt == 0:
         return flag, _TRIM_FLT_NEG_MAX
 
+    peak_band = roof.peak_y + ROOF_SLAB_THICK
     for i in range(2):
         if hits[0][i] and not hits[1][i]:
             yt = y_end[i] + 0.25
-            if roof.base_z - _TRIM_BASE_BAND_LO < yt < roof.base_z + _TRIM_BASE_BAND_HI:
+            if peak_band - _TRIM_BASE_BAND_LO < yt < peak_band + _TRIM_BASE_BAND_HI:
                 return 1, _TRIM_FLT_NEG_MAX
 
     lower_only = (hits[0][0] and not hits[1][0]) or (hits[0][1] and not hits[1][1])
@@ -1587,6 +1847,8 @@ def _build_roof_trim_and_rim(
             t_sv = float(dv)
         t_uv_mode = int(getattr(t_mat_info, "uv_mode", 0))
     has_ext_width = any(abs(px) > 1e-5 for px, _ in prof)
+    prof_min_y = min(fy for _, fy in prof)
+    prof_max_y = max(fy for _, fy in prof)
 
     vis_segs: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], int, float]] = []
     for i in range(n_ring):
@@ -1606,7 +1868,15 @@ def _build_roof_trim_and_rim(
             continue
         for s0, s1 in _clip_segment_by_others_3d(roof, pA, pB, others):
             for c0, c1 in _clip_segment_by_rooms_3d(s0, s1, rooms):
-                vis_segs.append((c0, c1, flag, cut_y))
+                seg_flag, seg_cut_y = flag, cut_y
+                cut_m = seg_flag & 0x18
+                if cut_m == 0x08 and seg_cut_y <= min(c0[1], c1[1]) + prof_min_y + 1e-4:
+                    seg_flag &= ~0x18
+                    seg_cut_y = _TRIM_FLT_NEG_MAX
+                elif cut_m == 0x18 and seg_cut_y >= max(c0[1], c1[1]) + prof_max_y - 1e-4:
+                    seg_flag &= ~0x18
+                    seg_cut_y = _TRIM_FLT_NEG_MAX
+                vis_segs.append((c0, c1, seg_flag, seg_cut_y))
 
     if not vis_segs:
         return
@@ -1633,7 +1903,7 @@ def _build_roof_trim_and_rim(
         chains[0] = (chains[-1][0][:-1] + chains[0][0], chains[0][1], chains[0][2])
         chains.pop()
 
-    for pts, _chain_flag, _chain_cut_y in chains:
+    for pts, chain_flag, chain_cut_y in chains:
         if len(pts) < 2:
             continue
         is_closed = len(pts) >= 4 and _pts_close_3d(pts[0], pts[-1])
@@ -1642,6 +1912,15 @@ def _build_roof_trim_and_rim(
         k_pts = len(pts)
         if k_pts < 2:
             continue
+
+        if chain_flag & 2:
+            chain_prof = [(min(fx, _TRIM_PUSHED_X_CLAMP), fy) for fx, fy in prof]
+            chain_has_ext_width = any(abs(px) > 1e-5 for px, _ in chain_prof)
+        else:
+            chain_prof = prof
+            chain_has_ext_width = has_ext_width
+
+        cut_mode = chain_flag & 0x18
 
         miters: List[Tuple[float, float, float]] = []
         for idx in range(k_pts):
@@ -1682,11 +1961,21 @@ def _build_roof_trim_and_rim(
             my = roof.slope_miter_y(p_cur[0], p_cur[2], mx, mz)
             miters.append((mx, my, mz))
 
+        def _apply_cut_y(py_val: float) -> float:
+            if cut_mode == 0x08:
+                return max(py_val, chain_cut_y)
+            if cut_mode == 0x18:
+                return min(py_val, chain_cut_y)
+            return py_val
+
         rings: List[List[Tuple[float, float, float]]] = []
         for idx in range(k_pts):
             px, py, pz = pts[idx]
             mx, my, mz = miters[idx]
-            rings.append([(px + mx * fx, py + my * fx + fy, pz + mz * fx) for fx, fy in prof])
+            rings.append([
+                (px + mx * fx, _apply_cut_y(py + my * fx + fy), pz + mz * fx)
+                for fx, fy in chain_prof
+            ])
 
         def _emit_strip(
             rA: List[Tuple[float, float, float]],
@@ -1694,29 +1983,45 @@ def _build_roof_trim_and_rim(
             u0: float,
             u1: float,
         ):
-            for j in range(len(prof) - 1):
+            for j in range(len(chain_prof) - 1):
+                a_same = _pts_close_3d(rA[j], rA[j + 1], 1e-6)
+                b_same = _pts_close_3d(rB[j], rB[j + 1], 1e-6)
+                if a_same and b_same:
+                    continue
+                if _pts_close_3d(rA[j], rB[j], 1e-6) and _pts_close_3d(rA[j + 1], rB[j + 1], 1e-6):
+                    continue
                 m0 = prof_modes[j] if j < len(prof_modes) else 0.0
                 m1 = prof_modes[j + 1] if (j + 1) < len(prof_modes) else 0.0
                 v0 = prof_vs[j] if j < len(prof_vs) else 0.0
                 v1 = prof_vs[j + 1] if (j + 1) < len(prof_vs) else 1.0
-                quad = [rA[j], rB[j], rB[j + 1], rA[j + 1]]
+                if a_same:
+                    poly = [rA[j], rB[j], rB[j + 1]]
+                elif b_same:
+                    poly = [rA[j], rB[j], rA[j + 1]]
+                else:
+                    poly = [rA[j], rB[j], rB[j + 1], rA[j + 1]]
                 if t_uv_mode in (1, 2) and (m0 > 0.5 or m1 > 0.5):
                     off = 64.0 if t_uv_mode == 2 else 0.0
-                    uv_q = [((qp[0] + off) * t_su, (qp[2] + off) * t_sv) for qp in quad]
+                    uv_q = [((qp[0] + off) * t_su, (qp[2] + off) * t_sv) for qp in poly]
                 else:
                     bv0 = (1.0 - v0) * t_sv
                     bv1 = (1.0 - v1) * t_sv
-                    uv_q = [(u0 * t_su, bv0), (u1 * t_su, bv0), (u1 * t_su, bv1), (u0 * t_su, bv1)]
-                _emit_poly_to_mesh(trim_md, quad, mat_key, flip=False, uv_pts=uv_q)
+                    if a_same:
+                        uv_q = [(u0 * t_su, bv0), (u1 * t_su, bv0), (u1 * t_su, bv1)]
+                    elif b_same:
+                        uv_q = [(u0 * t_su, bv0), (u1 * t_su, bv0), (u0 * t_su, bv1)]
+                    else:
+                        uv_q = [(u0 * t_su, bv0), (u1 * t_su, bv0), (u1 * t_su, bv1), (u0 * t_su, bv1)]
+                _emit_poly_to_mesh(trim_md, poly, mat_key, flip=False, uv_pts=uv_q)
 
         us = [0.0]
         for idx in range(1, k_pts):
             ds = math.hypot(pts[idx][0] - pts[idx - 1][0], pts[idx][2] - pts[idx - 1][2])
             us.append(us[-1] + ds)
 
-        if not is_closed and has_ext_width:
+        if not is_closed and chain_has_ext_width:
             p0x, p0y, p0z = pts[0]
-            cap0 = [(p0x, p0y + fy, p0z) for _, fy in prof]
+            cap0 = [(p0x, _apply_cut_y(p0y + fy), p0z) for _, fy in chain_prof]
             _emit_strip(cap0, rings[0], 0.0, 0.0)
 
         n_segs = k_pts if is_closed else (k_pts - 1)
@@ -1726,9 +2031,9 @@ def _build_roof_trim_and_rim(
             u1 = (us[-1] + math.hypot(pts[0][0] - pts[-1][0], pts[0][2] - pts[-1][2])) if (is_closed and idx == k_pts - 1) else us[nxt]
             _emit_strip(rings[idx], rings[nxt], u0, u1)
 
-        if not is_closed and has_ext_width:
+        if not is_closed and chain_has_ext_width:
             p1x, p1y, p1z = pts[-1]
-            cap1 = [(p1x, p1y + fy, p1z) for _, fy in prof]
+            cap1 = [(p1x, _apply_cut_y(p1y + fy), p1z) for _, fy in chain_prof]
             _emit_strip(rings[-1], cap1, us[-1], us[-1])
 
 
@@ -1868,7 +2173,8 @@ def _build_gable_walls_for_level(
 
     for idx, rec in enumerate(segs):
         pA, pB = rec["pts_xz"][0], rec["pts_xz"][-1]
-        ys_r = rec["ys_top"]
+        bz_r = rec["base_z"]
+        ys_r = [max(bz_r, y - WALL_TOP_DROP) for y in rec["ys_top"]]
         ax, ay = pA[1], pA[0]
         bx, by = pB[1], pB[0]
         dx, dy = bx - ax, by - ay
@@ -1897,8 +2203,8 @@ def _build_gable_walls_for_level(
 
     for idx, rec in enumerate(segs):
         pts_xz = rec["pts_xz"]
-        ys_top = rec["ys_top"]
         base_z = rec["base_z"]
+        ys_top = [max(base_z, y - WALL_TOP_DROP) for y in rec["ys_top"]]
         half_t = rec["half_t"]
         roof_max_y = rec["roof_max_y"]
 
@@ -2009,12 +2315,45 @@ def _build_gable_walls_for_level(
                 is_curved_chord=False,
             )
             if holes_uv:
-                sp_holes_g = math.hypot(
-                    (p_bl[0] + p_br[0] - p_al[0] - p_ar[0]) * 0.5,
-                    (p_bl[1] + p_br[1] - p_al[1] - p_ar[1]) * 0.5,
-                )
-                if sp_holes_g <= 1e-6:
-                    sp_holes_g = u_span_g
+                if len(pts_xz) == 3 and abs(ys_top[1] - 0.5 * (ys_top[0] + ys_top[2])) > 1e-4:
+                    p_ml = (0.5 * (p_al[0] + p_bl[0]), 0.5 * (p_al[1] + p_bl[1]))
+                    p_mr = (0.5 * (p_ar[0] + p_br[0]), 0.5 * (p_ar[1] + p_br[1]))
+                    amx, amy = 0.5 * (ax + bx), 0.5 * (ay + by)
+                    sub_defs = (
+                        (p_al, p_ar, p_ml, p_mr, ax, ay, amx, amy, ys_top[0], ys_top[1], cap_a_flag, False, u_a_g, u_l_at_a_g, 0.5 * (u_l_at_a_g + u_l_at_b_g), u_r_at_a_g, 0.5 * (u_r_at_a_g + u_r_at_b_g)),
+                        (p_ml, p_mr, p_bl, p_br, amx, amy, bx, by, ys_top[1], ys_top[2], False, cap_b_flag, 0.5 * (u_a_g + u_b_g), 0.5 * (u_l_at_a_g + u_l_at_b_g), u_l_at_b_g, 0.5 * (u_r_at_a_g + u_r_at_b_g), u_r_at_b_g),
+                    )
+                    total_applied = 0
+                    for qal, qar, qbl, qbr, qax, qay, qbx, qby, h0, h1, ca_f, cb_f, ua_s, ul0, ul1, ur0, ur1 in sub_defs:
+                        qholes = project_cutouts_to_wall_panel(
+                            openings_lvl, qax, qay, qbx, qby,
+                            base_z, base_z, h0, h1, is_curved_chord=False,
+                        )
+                        sp_s = 0.5 * u_span_g
+                        total_applied += build_wall_panel_with_cutouts(
+                            wall_md,
+                            qal, qar, qbl, qbr,
+                            base_z, base_z, h0, h1,
+                            holes_uv=qholes or [],
+                            mat_key=mat_key,
+                            cap_a=ca_f,
+                            cap_b=cb_f,
+                            draw_top=False,
+                            draw_bot=False,
+                            mat_left=mk_g,
+                            mat_right=mk_g,
+                            uv_left_fn=lambda u, z, bz=base_z, th=tag_h_g, su=su_g, sv=sv_g, ua=ua_s, sp=sp_s, u0=ul0, u1=ul1: wall_uv(
+                                u0 + ((u - ua) / sp) * (u1 - u0), z, bz, th, su, sv
+                            ),
+                            uv_right_fn=lambda u, z, bz=base_z, th=tag_h_g, su=su_g, sv=sv_g, ua=ua_s, sp=sp_s, u0=ur0, u1=ur1: wall_uv(
+                                u0 + ((u - ua) / sp) * (u1 - u0), z, bz, th, su, sv
+                            ),
+                            u_world_offset=ua_s,
+                            axis_a=(qax, qay),
+                            axis_b=(qbx, qby),
+                        )
+                    if total_applied > 0:
+                        continue
                 applied = build_wall_panel_with_cutouts(
                     wall_md,
                     p_al, p_ar, p_bl, p_br,
@@ -2027,13 +2366,15 @@ def _build_gable_walls_for_level(
                     draw_bot=False,
                     mat_left=mk_g,
                     mat_right=mk_g,
-                    uv_left_fn=lambda u, z, bz=base_z, th=tag_h_g, su=su_g, sv=sv_g, ua=u_a_g, sp=sp_holes_g, u0=u_l_at_a_g, u1=u_l_at_b_g: wall_uv(
+                    uv_left_fn=lambda u, z, bz=base_z, th=tag_h_g, su=su_g, sv=sv_g, ua=u_a_g, sp=u_span_g, u0=u_l_at_a_g, u1=u_l_at_b_g: wall_uv(
                         u0 + ((u - ua) / sp) * (u1 - u0), z, bz, th, su, sv
                     ),
-                    uv_right_fn=lambda u, z, bz=base_z, th=tag_h_g, su=su_g, sv=sv_g, ua=u_a_g, sp=sp_holes_g, u0=u_r_at_a_g, u1=u_r_at_b_g: wall_uv(
+                    uv_right_fn=lambda u, z, bz=base_z, th=tag_h_g, su=su_g, sv=sv_g, ua=u_a_g, sp=u_span_g, u0=u_r_at_a_g, u1=u_r_at_b_g: wall_uv(
                         u0 + ((u - ua) / sp) * (u1 - u0), z, bz, th, su, sv
                     ),
                     u_world_offset=u_a_g,
+                    axis_a=(ax, ay),
+                    axis_b=(bx, by),
                 )
                 if applied > 0:
                     continue
@@ -2068,291 +2409,6 @@ def _build_gable_walls_for_level(
                 [(p_br[0], p_br[1], base_z), (p_bl[0], p_bl[1], base_z), l_tops[-1], r_tops[-1]]
             )
 
-
-# =============================================================================
-# =============================================================================
-
-def _collect_roof_ridge_polylines(roof: PreparedRoof) -> List[List[Tuple[float, float, float]]]:
-    gw, gh = roof.grid_w, roof.grid_h
-    if gw < 3 or gh < 3:
-        return []
-    ov = roof.ovh
-    ix0, ix1 = ov[0], gw - 1 - ov[2]
-    iy0, iy1 = ov[3], gh - 1 - ov[1]
-    if ix1 <= ix0 or iy1 <= iy0:
-        return []
-
-    def _sample_line(a: Tuple[float, float], b: Tuple[float, float]) -> List[Tuple[float, float, float]]:
-        steps = max(1, int(round(max(abs(b[0] - a[0]), abs(b[1] - a[1])))))
-        out = []
-        for s in range(steps + 1):
-            t = s / float(steps)
-            ix = a[0] + (b[0] - a[0]) * t
-            iy = a[1] + (b[1] - a[1]) * t
-            wx, wz = roof.grid_to_world(ix, iy)
-            hv = roof.height_at(wx, wz, eps=-0.05)
-            if hv is None:
-                i_c = max(0, min(gw - 1, int(round(ix))))
-                j_c = max(0, min(gh - 1, int(round(iy))))
-                hv = float(roof.grid[i_c, j_c]) * roof.height + roof.base_z
-            out.append((wx, hv + ROOF_SLAB_THICK, wz))
-        return out
-
-    def _extend_from_to_border(origin: Tuple[float, float], dir_xy: Tuple[float, float]) -> Tuple[float, float]:
-        ox, oy = origin
-        dx, dy = dir_xy
-        t_max = 1e9
-        if dx < -1e-9:
-            t_max = min(t_max, -ox / dx)
-        elif dx > 1e-9:
-            t_max = min(t_max, (gw - 1 - ox) / dx)
-        if dy < -1e-9:
-            t_max = min(t_max, -oy / dy)
-        elif dy > 1e-9:
-            t_max = min(t_max, (gh - 1 - oy) / dy)
-        if t_max <= 0.0 or t_max >= 1e8:
-            return origin
-        return (ox + dx * t_max, oy + dy * t_max)
-
-    lines: List[List[Tuple[float, float, float]]] = []
-    t_id = roof.type_id
-    rot = roof.rot
-    sx = ix1 - ix0
-    sy = iy1 - iy0
-
-    if t_id == 1:
-        if rot in (0, 4):
-            ym = 0.5 * (iy0 + iy1)
-            lines.append(_sample_line((0, ym), (gw - 1, ym)))
-        else:
-            xm = 0.5 * (ix0 + ix1)
-            lines.append(_sample_line((xm, 0), (xm, gh - 1)))
-    elif t_id == 2:
-        if sx >= sy:
-            half = sy * 0.5
-            ym = 0.5 * (iy0 + iy1)
-            r0 = (ix0 + half, ym)
-            r1 = (ix1 - half, ym)
-            if abs(r1[0] - r0[0]) > 0.25:
-                lines.append(_sample_line(r0, r1))
-            lines.append(_sample_line(_extend_from_to_border(r0, (-1.0, -1.0)), r0))
-            lines.append(_sample_line(_extend_from_to_border(r0, (-1.0, 1.0)), r0))
-            lines.append(_sample_line(_extend_from_to_border(r1, (1.0, -1.0)), r1))
-            lines.append(_sample_line(_extend_from_to_border(r1, (1.0, 1.0)), r1))
-        else:
-            half = sx * 0.5
-            xm = 0.5 * (ix0 + ix1)
-            r0 = (xm, iy0 + half)
-            r1 = (xm, iy1 - half)
-            if abs(r1[1] - r0[1]) > 0.25:
-                lines.append(_sample_line(r0, r1))
-            lines.append(_sample_line(_extend_from_to_border(r0, (-1.0, -1.0)), r0))
-            lines.append(_sample_line(_extend_from_to_border(r0, (1.0, -1.0)), r0))
-            lines.append(_sample_line(_extend_from_to_border(r1, (-1.0, 1.0)), r1))
-            lines.append(_sample_line(_extend_from_to_border(r1, (1.0, 1.0)), r1))
-    elif t_id == 6:
-        if rot in (0, 4):
-            half_c = sy * 0.5
-            ym = 0.5 * (iy0 + iy1)
-            if rot == 0:
-                if sx >= half_c:
-                    rh = (ix0 + half_c, ym)
-                    lines.append(_sample_line(rh, (gw - 1, ym)))
-                    lines.append(_sample_line(_extend_from_to_border(rh, (-1.0, -1.0)), rh))
-                    lines.append(_sample_line(_extend_from_to_border(rh, (-1.0, 1.0)), rh))
-                else:
-                    k_end = min(half_c, float(gw - 1 - ix0))
-                    j0 = (ix0 + k_end, iy0 + k_end)
-                    j1 = (ix0 + k_end, iy1 - k_end)
-                    lines.append(_sample_line(_extend_from_to_border(j0, (-1.0, -1.0)), j0))
-                    lines.append(_sample_line(_extend_from_to_border(j1, (-1.0, 1.0)), j1))
-                    if abs(j1[1] - j0[1]) > 0.25:
-                        lines.append(_sample_line(j0, j1))
-            else:
-                if sx >= half_c:
-                    rh = (ix1 - half_c, ym)
-                    lines.append(_sample_line((0, ym), rh))
-                    lines.append(_sample_line(_extend_from_to_border(rh, (1.0, -1.0)), rh))
-                    lines.append(_sample_line(_extend_from_to_border(rh, (1.0, 1.0)), rh))
-                else:
-                    k_end = min(half_c, float(ix1))
-                    j0 = (ix1 - k_end, iy0 + k_end)
-                    j1 = (ix1 - k_end, iy1 - k_end)
-                    lines.append(_sample_line(_extend_from_to_border(j0, (1.0, -1.0)), j0))
-                    lines.append(_sample_line(_extend_from_to_border(j1, (1.0, 1.0)), j1))
-                    if abs(j1[1] - j0[1]) > 0.25:
-                        lines.append(_sample_line(j0, j1))
-        else:
-            half_c = sx * 0.5
-            xm = 0.5 * (ix0 + ix1)
-            if rot == 6:
-                if sy >= half_c:
-                    rh = (xm, iy0 + half_c)
-                    lines.append(_sample_line(rh, (xm, gh - 1)))
-                    lines.append(_sample_line(_extend_from_to_border(rh, (-1.0, -1.0)), rh))
-                    lines.append(_sample_line(_extend_from_to_border(rh, (1.0, -1.0)), rh))
-                else:
-                    k_end = min(half_c, float(gh - 1 - iy0))
-                    j0 = (ix0 + k_end, iy0 + k_end)
-                    j1 = (ix1 - k_end, iy0 + k_end)
-                    lines.append(_sample_line(_extend_from_to_border(j0, (-1.0, -1.0)), j0))
-                    lines.append(_sample_line(_extend_from_to_border(j1, (1.0, -1.0)), j1))
-                    if abs(j1[0] - j0[0]) > 0.25:
-                        lines.append(_sample_line(j0, j1))
-            else:
-                if sy >= half_c:
-                    rh = (xm, iy1 - half_c)
-                    lines.append(_sample_line((xm, 0), rh))
-                    lines.append(_sample_line(_extend_from_to_border(rh, (-1.0, 1.0)), rh))
-                    lines.append(_sample_line(_extend_from_to_border(rh, (1.0, 1.0)), rh))
-                else:
-                    k_end = min(half_c, float(iy1))
-                    j0 = (ix0 + k_end, iy1 - k_end)
-                    j1 = (ix1 - k_end, iy1 - k_end)
-                    lines.append(_sample_line(_extend_from_to_border(j0, (-1.0, 1.0)), j0))
-                    lines.append(_sample_line(_extend_from_to_border(j1, (1.0, 1.0)), j1))
-                    if abs(j1[0] - j0[0]) > 0.25:
-                        lines.append(_sample_line(j0, j1))
-    return lines
-
-
-def _roof_bounds_halfplanes(roof: PreparedRoof) -> List[Tuple[float, float, float]]:
-    c0 = roof.grid_to_world(0, 0)
-    c1 = roof.grid_to_world(roof.grid_w - 1, 0)
-    c2 = roof.grid_to_world(roof.grid_w - 1, roof.grid_h - 1)
-    c3 = roof.grid_to_world(0, roof.grid_h - 1)
-    poly2 = [c0, c1, c2, c3]
-    if _poly_area_2d(poly2) < 0.0:
-        poly2.reverse()
-    planes: List[Tuple[float, float, float]] = []
-    for i in range(4):
-        x0, z0 = poly2[i]
-        x1, z1 = poly2[(i + 1) % 4]
-        a = -(z1 - z0)
-        b = x1 - x0
-        c = -(a * x0 + b * z0)
-        planes.append((a, b, c))
-    return planes
-
-
-def _build_roof_ridges(
-    roof: PreparedRoof,
-    others: List[PreparedRoof],
-    rooms: List[ClosedRoom2D],
-    md: MeshData,
-):
-    mi = roof.mat_info
-    if mi is None or not getattr(mi, "ridge_inst", 0):
-        return
-    if roof.type_id not in (1, 2, 6):
-        return
-    ridge_lines = _collect_roof_ridge_polylines(roof)
-    if not ridge_lines:
-        return
-
-    ridge_key = (
-        "s4_ridge",
-        int(mi.ridge_inst),
-        int(mi.ridge_grp),
-        tuple(mi.tint),
-    )
-    half_w = 0.14
-    peak_lift = 0.022
-    side_drop = 0.015
-    strip_h = 44.0
-    u_repeat_m = 4.5 * half_w
-    v_top = 1.0 - 0.5 / strip_h
-    v_bot = 0.5 / strip_h
-    roof_max_y = roof.peak_y + ROOF_SLAB_THICK
-    bound_planes = _roof_bounds_halfplanes(roof)
-
-    def _clip_to_roof_bounds(poly: List[Tuple[float, float, float]]) -> List[Tuple[float, float, float]]:
-        curr = poly
-        for a, b, c in bound_planes:
-            curr, _ = _clip_poly_halfplane_3d(curr, a, b, c)
-            if not curr:
-                break
-        return curr
-
-    def _interp_uv(pt, origin, ax_u2, seg_len2, u0, u1, side_dir, width_m):
-        rx = pt[0] - origin[0]
-        rz = pt[2] - origin[2]
-        t_u = (rx * ax_u2[0] + rz * ax_u2[1]) / seg_len2 if seg_len2 > 1e-6 else 0.0
-        t_u = max(0.0, min(1.0, t_u))
-        t_v = (rx * side_dir[0] + rz * side_dir[1]) / width_m if width_m > 1e-6 else 0.0
-        t_v = max(0.0, min(1.0, t_v))
-        return (u0 + (u1 - u0) * t_u, v_top + (v_bot - v_top) * t_v)
-
-    for line in ridge_lines:
-        if len(line) < 2:
-            continue
-        s_acc = 0.0
-        for i in range(len(line) - 1):
-            p0 = line[i]
-            p1 = line[i + 1]
-            dx = p1[0] - p0[0]
-            dy = p1[1] - p0[1]
-            dz = p1[2] - p0[2]
-            seg_len3 = math.sqrt(dx * dx + dy * dy + dz * dz)
-            seg_len2 = math.hypot(dx, dz)
-            if seg_len2 < 1e-4:
-                continue
-            mx, mz = 0.5 * (p0[0] + p1[0]), 0.5 * (p0[2] + p1[2])
-            pts_xz = [(p0[0], p0[2]), (p1[0], p1[2]), (mx, mz)]
-            if _tri_hidden_by_others(roof, others, pts_xz, (mx, mz)):
-                s_acc += seg_len3
-                continue
-            nx = -dz / seg_len2
-            nz = dx / seg_len2
-            ax_u2 = (dx / seg_len2, dz / seg_len2)
-
-            def _side_y(sx: float, sz: float, fallback: float) -> float:
-                hv = roof.height_at(sx, sz, eps=-0.05)
-                if hv is None:
-                    iu, iv = roof.world_to_grid(sx, sz)
-                    iu = max(0.0, min(float(roof.grid_w - 1), iu))
-                    iv = max(0.0, min(float(roof.grid_h - 1), iv))
-                    cx, cz = roof.grid_to_world(iu, iv)
-                    hv = roof.height_at(cx, cz, eps=-0.05)
-                return (hv + ROOF_SLAB_THICK + side_drop) if hv is not None else (fallback + side_drop)
-
-            c0 = (p0[0], p0[1] + peak_lift, p0[2])
-            c1 = (p1[0], p1[1] + peak_lift, p1[2])
-            l0 = (p0[0] + nx * half_w, _side_y(p0[0] + nx * half_w, p0[2] + nz * half_w, p0[1]), p0[2] + nz * half_w)
-            l1 = (p1[0] + nx * half_w, _side_y(p1[0] + nx * half_w, p1[2] + nz * half_w, p1[1]), p1[2] + nz * half_w)
-            r0 = (p0[0] - nx * half_w, _side_y(p0[0] - nx * half_w, p0[2] - nz * half_w, p0[1]), p0[2] - nz * half_w)
-            r1 = (p1[0] - nx * half_w, _side_y(p1[0] - nx * half_w, p1[2] - nz * half_w, p1[1]), p1[2] - nz * half_w)
-            u0 = s_acc / u_repeat_m
-            u1 = (s_acc + seg_len3) / u_repeat_m
-            s_acc += seg_len3
-            q_l = [l0, l1, c1, c0]
-            uv_l = [(u0, v_bot), (u1, v_bot), (u1, v_top), (u0, v_top)]
-            q_r = [c0, c1, r1, r0]
-            uv_r = [(u0, v_top), (u1, v_top), (u1, v_bot), (u0, v_bot)]
-            for q, uvs, side_dir in ((q_l, uv_l, (nx, nz)), (q_r, uv_r, (-nx, -nz))):
-                q_bound = _clip_to_roof_bounds(q)
-                if not q_bound:
-                    continue
-                was_clipped = not (len(q_bound) == 4 and all(q_bound[k] == q[k] for k in range(4)))
-                if was_clipped:
-                    re_y: List[Tuple[float, float, float]] = []
-                    for pt in q_bound:
-                        hv = roof.height_at(pt[0], pt[2], eps=-0.05)
-                        if hv is not None:
-                            t_v = ((pt[0] - c0[0]) * side_dir[0] + (pt[2] - c0[2]) * side_dir[1]) / half_w
-                            t_v = max(0.0, min(1.0, t_v))
-                            lift = peak_lift * (1.0 - t_v) + side_drop * t_v
-                            re_y.append((pt[0], hv + ROOF_SLAB_THICK + lift, pt[2]))
-                        else:
-                            re_y.append(pt)
-                    q_bound = re_y
-                pcs = _cut_poly_by_rooms(q_bound, rooms, roof_max_y) if rooms else [q_bound]
-                for pc in pcs:
-                    if not was_clipped and len(pc) == 4 and all(pc[k] == q[k] for k in range(4)):
-                        pc_uv = uvs
-                    else:
-                        pc_uv = [_interp_uv(pt, c0, ax_u2, seg_len2, u0, u1, side_dir, half_w) for pt in pc]
-                    _emit_poly_to_mesh(md, pc, ridge_key, flip=False, uv_pts=pc_uv)
 
 
 def build_roofs(lot, cut_openings: bool = True) -> Dict[int, Tuple[MeshData, MeshData, MeshData]]:
@@ -2395,7 +2451,6 @@ def build_roofs(lot, cut_openings: bool = True) -> Dict[int, Tuple[MeshData, Mes
             _build_poly_roof_surfaces(r, others, rooms, roofs_md)
         else:
             _build_grid_roof_surfaces(r, others, rooms, roofs_md)
-            _build_roof_ridges(r, others, rooms, roofs_md)
 
         _build_roof_trim_and_rim(
             r, others, rooms, trims_md,

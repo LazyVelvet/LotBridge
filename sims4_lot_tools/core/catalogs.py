@@ -45,8 +45,8 @@ class StairCatalog:
     wall_key: RKey
     mat_variant: int
     is_tiled: bool
-    b_fc: int
-    b_fd: int
+    extra_flag_a: int
+    extra_flag_b: int
     side_pairs: List[Tuple[RKey, RKey]] = field(default_factory=list)
 
 
@@ -91,7 +91,7 @@ class WallCatalog:
     ver: int
     matd_by_tag: Dict[int, RKey] = field(default_factory=dict)
     flags_u32: int = 0
-    be_flags: int = 0
+    wall_flags: int = 0
     corner_diffuse: Dict[int, RKey] = field(default_factory=dict)  # ((mem_hi) << 4) | tag -> _IMG RKey
     corner_mask: int = 0
     corner_min_run: int = 0
@@ -99,7 +99,7 @@ class WallCatalog:
 
     @property
     def has_plat_push_flag(self) -> bool:
-        return bool(self.be_flags & 2)
+        return bool(self.wall_flags & 2)
 
     @property
     def has_corners(self) -> bool:
@@ -171,10 +171,10 @@ def parse_stair_catalog(inst: int, buf: bytes) -> Optional[StairCatalog]:
     k_step = rk()
     k_bot = rk()
     k_land = rk()
-    _k_c8 = rk()
+    _ = rk()
     k_wall = rk()
     if ver >= 6:
-        _k_70 = rk()
+        _ = rk()
     if pos + 3 > n:
         return None
     pos += 3
@@ -191,15 +191,15 @@ def parse_stair_catalog(inst: int, buf: bytes) -> Optional[StairCatalog]:
     if ver >= 10 and pos < n:
         is_tiled = bool(buf[pos])
         pos += 1
-    b_fc = 0
+    extra_flag_a = 0
     if ver >= 11:
-        _k_e8 = rk()
+        _ = rk()
         if pos < n:
-            b_fc = buf[pos]
+            extra_flag_a = buf[pos]
             pos += 1
-    b_fd = 0
+    extra_flag_b = 0
     if ver >= 12 and pos < n:
-        b_fd = buf[pos]
+        extra_flag_b = buf[pos]
         pos += 1
     side_pairs: List[Tuple[RKey, RKey]] = []
     if ver >= 13 and pos < n:
@@ -213,7 +213,7 @@ def parse_stair_catalog(inst: int, buf: bytes) -> Optional[StairCatalog]:
         inst=inst, ver=ver,
         step_modl=k_step, bot_modl=k_bot, land_modl=k_land,
         wall_key=k_wall, mat_variant=mat, is_tiled=is_tiled,
-        b_fc=b_fc, b_fd=b_fd, side_pairs=side_pairs,
+        extra_flag_a=extra_flag_a, extra_flag_b=extra_flag_b, side_pairs=side_pairs,
     )
 
 
@@ -474,7 +474,7 @@ def parse_cwal_catalog(inst: int, buf: bytes) -> Optional[WallCatalog]:
     if not matd_by_tag:
         return None
     flags_u32 = 0
-    be_flags = 0
+    wall_flags = 0
     corner_diffuse: Dict[int, RKey] = {}
     corner_mask = 0
     corner_min_run = 0
@@ -489,7 +489,7 @@ def parse_cwal_catalog(inst: int, buf: bytes) -> Optional[WallCatalog]:
                     ok_vec = False
                     break
                 b_raw = int(buf[off])
-                b_mem = b_raw & 0x7F
+                b_code = b_raw & 0x7F
                 d_inst, d_type, d_grp = struct.unpack_from("<QII", buf, off + 1)
                 off += 17
                 if b_raw & 0x80:
@@ -498,22 +498,22 @@ def parse_cwal_catalog(inst: int, buf: bytes) -> Optional[WallCatalog]:
                         break
                     off += 32
                 if d_inst != 0 and d_type != 0:
-                    corner_diffuse[b_mem] = (int(d_type), int(d_grp), int(d_inst))
-                corner_mask |= (b_mem >> 4)
+                    corner_diffuse[b_code] = (int(d_type), int(d_grp), int(d_inst))
+                corner_mask |= (b_code >> 4)
         if ok_vec and off + 4 <= n:
             flags_u32 = int(struct.unpack_from("<I", buf, off)[0])
             corner_min_run = flags_u32 & 0xFF
             corner_type = (flags_u32 >> 8) & 0x7F
             if (flags_u32 >> 31) & 1:
-                be_flags |= 1
+                wall_flags |= 1
             if ver >= 8 and ((flags_u32 >> 30) & 1):
-                be_flags |= 2
+                wall_flags |= 2
     return WallCatalog(
         inst=inst,
         ver=ver,
         matd_by_tag=matd_by_tag,
         flags_u32=flags_u32,
-        be_flags=be_flags,
+        wall_flags=wall_flags,
         corner_diffuse=corner_diffuse,
         corner_mask=corner_mask,
         corner_min_run=corner_min_run,
@@ -954,9 +954,9 @@ class CatalogCache:
             self._cwals[i] = parse_cwal_catalog(i, buf) if buf else None
         return self._cwals[i]
 
-    def get_cwal_be_flags(self, inst: int) -> int:
+    def get_cwal_flags(self, inst: int) -> int:
         cat = self.get_cwal(inst)
-        return int(cat.be_flags) if cat is not None else 0
+        return int(cat.wall_flags) if cat is not None else 0
 
     def get_cflr(self, inst: int) -> Optional[FloorCatalog]:
         if not inst:

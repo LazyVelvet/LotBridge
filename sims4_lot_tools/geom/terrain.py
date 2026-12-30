@@ -21,6 +21,8 @@ from .mesh_data import MeshData, expand_contour_with_arcs, point_in_poly, poly_s
 
 
 TERRAIN_PAINT_UV_SCALE = 0.5
+TERRAIN_CUTOUT_SKIRT_DEPTH_M = 0.15
+TERRAIN_CUTOUT_SKIRT_OFFSET_M = 0.01
 TERRAIN_PAINT_MAX_LAYERS = 8
 _INV_255_F32 = np.float32(1.0 / 255.0)
 
@@ -142,7 +144,7 @@ def _apply_layer2_blocks(lot: LotModel, lo_grid: np.ndarray, hi_grid: np.ndarray
                     n_lo, n_hi = f2, f2
                 elif blk.kind == POOL_KIND:
                     n_lo, n_hi = -FLT_MAX, f2
-                elif blk.b81 != 0:
+                elif blk.has_ceiling != 0:
                     n_lo, n_hi = f2, FLT_MAX
                 else:
                     n_lo, n_hi = f2, f2
@@ -279,13 +281,13 @@ def _apply_layer4_stairs(lot: LotModel, lo_grid: np.ndarray, hi_grid: np.ndarray
             drop = n_steps * STAIR_STEP_H
             seg_bot_z = cur_z - drop
             is_last = (si == n_segs - 1)
-            u13 = int(math.ceil(drop - 1e-5))
+            drop_cells = int(math.ceil(drop - 1e-5))
             frac_drop = abs(drop - round(drop)) > 1e-4
-            bot_start_s = float(max(0, u13 - 1)) if frac_drop else float(u13)
+            bot_start_s = float(max(0, drop_cells - 1)) if frac_drop else float(drop_cells)
             extra_len = 1.0 if is_last else 0.0
 
-            xs = [cx, cx + ux * (max(length, float(u13)) + extra_len)]
-            ys = [cy, cy + uy * (max(length, float(u13)) + extra_len)]
+            xs = [cx, cx + ux * (max(length, float(drop_cells)) + extra_len)]
+            ys = [cy, cy + uy * (max(length, float(drop_cells)) + extra_len)]
             x_lo, x_hi = max(0, int(math.floor(min(xs) - half_w - 1))), min(H, int(math.ceil(max(xs) + half_w + 1)))
             y_lo, y_hi = max(0, int(math.floor(min(ys) - half_w - 1))), min(W, int(math.ceil(max(ys) + half_w + 1)))
 
@@ -296,7 +298,7 @@ def _apply_layer4_stairs(lot: LotModel, lo_grid: np.ndarray, hi_grid: np.ndarray
                     t = dx * nx + dy * ny
                     if abs(t) > half_w + eps:
                         continue
-                    if is_last and (bot_start_s - eps) <= s <= (float(u13) + extra_len + eps):
+                    if is_last and (bot_start_s - eps) <= s <= (float(drop_cells) + extra_len + eps):
                         n_lo, n_hi = seg_bot_z - TOL_BOT, seg_bot_z + TOL_BOT
                         lo_grid[gx, gz], hi_grid[gx, gz] = _intersect_interval(
                             float(lo_grid[gx, gz]), float(hi_grid[gx, gz]), n_lo, n_hi
@@ -611,6 +613,29 @@ def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
         return l0 * z0 + l1 * z1 + l2 * z2
 
     cdiag = getattr(lot, "curved_diag", None)
+    from .stairs import get_stair_cutout_cells
+    stair_cutout_l0 = get_stair_cutout_cells(lot, 0)
+
+    def _q_edge_pt(pt: Tuple[float, float, float]) -> Tuple[int, int]:
+        return (int(round(pt[0] * 10000.0)), int(round(pt[1] * 10000.0)))
+
+    kept_dir_edges: Dict[Tuple[Tuple[int, int], Tuple[int, int]], Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = {}
+    cutout_dir_edges = set()
+
+    def _record_kept_tri(p0: Tuple[float, float, float], p1: Tuple[float, float, float], p2: Tuple[float, float, float]) -> None:
+        kept_dir_edges[(_q_edge_pt(p0), _q_edge_pt(p1))] = (p0, p1)
+        kept_dir_edges[(_q_edge_pt(p1), _q_edge_pt(p2))] = (p1, p2)
+        kept_dir_edges[(_q_edge_pt(p2), _q_edge_pt(p0))] = (p2, p0)
+
+    def _record_cutout_poly(poly_2d) -> None:
+        n_p = len(poly_2d)
+        for idx_p in range(n_p):
+            pa = poly_2d[idx_p]
+            pb = poly_2d[(idx_p + 1) % n_p]
+            qa = (int(round(pa[0] * 10000.0)), int(round(pa[1] * 10000.0)))
+            qb = (int(round(pb[0] * 10000.0)), int(round(pb[1] * 10000.0)))
+            if qa != qb:
+                cutout_dir_edges.add((qa, qb))
 
     for gx in range(W):
         for gz in range(H):
@@ -620,6 +645,11 @@ def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
             nw = vid(gx + 1, gz)
             cc = cid(gx, gz)
             tris_q = ((nw, sw, cc), (ne, nw, cc), (se, ne, cc), (sw, se, cc))
+            if stair_cutout_l0 and (gx, gz) in stair_cutout_l0:
+                for i0, i1, i2 in tris_q:
+                    v0, v1, v2 = verts[i0], verts[i1], verts[i2]
+                    _record_cutout_poly(((v0[0], v0[1]), (v1[0], v1[1]), (v2[0], v2[1])))
+                continue
             x0_c, y0_c = float(gz), float(gx)
             cell_arcs = [
                 (sec, bb) for sec, bb in arc_sectors_l0
@@ -655,6 +685,7 @@ def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
                             continue
                         in_lune = point_in_arc_lunes(pcx, pcy, cell_lunes) if cell_lunes else False
                         if is_l3_cut and (not in_lune or _pt_in_poly_list(pcx, pcy, basement_polys_m1)):
+                            _record_cutout_poly(poly)
                             continue
                         under_stilt = False
                         if stilt_polys_l0:
@@ -682,6 +713,7 @@ def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
                                 ((v2[0] * 4.0 + 0.5) * inv_hn, (v2[1] * 4.0 + 0.5) * inv_wn),
                             ])
                             md.mat_keys.append(mat_t)
+                            _record_kept_tri(v0, v1, v2)
                         else:
                             for sp in sub_pieces:
                                 for t0, t1, t2 in fan_triangulate_convex(sp, ccw=True):
@@ -694,9 +726,13 @@ def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
                                         ((pt2[0] * 4.0 + 0.5) * inv_hn, (pt2[1] * 4.0 + 0.5) * inv_wn),
                                     ]
                                     md.add_face((pt0, pt1, pt2), uvs, mat_t)
+                                    _record_kept_tri(pt0, pt1, pt2)
                     continue
 
                 if l3_sub is not None and int(l3_sub[gx, gz, q]) in e7fc_set:
+                    if not _in_pool_or_fountain_m1(gx, gz, q):
+                        v0, v1, v2 = verts[i0], verts[i1], verts[i2]
+                        _record_cutout_poly(((v0[0], v0[1]), (v1[0], v1[1]), (v2[0], v2[1])))
                     continue
                 if _in_pool_or_fountain_m1(gx, gz, q):
                     continue
@@ -725,6 +761,7 @@ def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
                                     ((pt2[0] * 4.0 + 0.5) * inv_hn, (pt2[1] * 4.0 + 0.5) * inv_wn),
                                 ]
                                 md.add_face((pt0, pt1, pt2), uvs, mat_t)
+                                _record_kept_tri(pt0, pt1, pt2)
                         continue
                 md.faces.append((i0, i1, i2))
                 md.uvs.append([
@@ -733,6 +770,52 @@ def build_terrain_mesh(lot: LotModel, cut_floors: bool = True) -> MeshData:
                     ((verts[i2][0] * 4.0 + 0.5) * inv_hn, (verts[i2][1] * 4.0 + 0.5) * inv_wn),
                 ])
                 md.mat_keys.append(mat_t)
+                _record_kept_tri(verts[i0], verts[i1], verts[i2])
+
+    if cutout_dir_edges:
+        skirt_edges = []
+        corner_normals: Dict[Tuple[int, int], List[Tuple[float, float]]] = {}
+        for (qa, qb), (p0, p1) in kept_dir_edges.items():
+            if (qb, qa) not in cutout_dir_edges or (qb, qa) in kept_dir_edges:
+                continue
+            dx = p1[0] - p0[0]
+            dy = p1[1] - p0[1]
+            ln = math.hypot(dx, dy)
+            if ln < 1e-6:
+                continue
+            nx = -dy / ln
+            ny = dx / ln
+            skirt_edges.append((qa, qb, p0, p1, nx, ny))
+            corner_normals.setdefault(qa, []).append((nx, ny))
+            corner_normals.setdefault(qb, []).append((nx, ny))
+
+        def _skirt_bot_offset(qpt: Tuple[int, int], nx: float, ny: float) -> Tuple[float, float]:
+            nlist = corner_normals.get(qpt) or ((nx, ny),)
+            uniq: List[Tuple[float, float]] = []
+            for vx, vy in nlist:
+                if not any(vx * ux + vy * uy > 0.999 for ux, uy in uniq):
+                    uniq.append((vx, vy))
+            if len(uniq) == 2:
+                bx = uniq[0][0] + uniq[1][0]
+                by = uniq[0][1] + uniq[1][1]
+                denom = bx * uniq[0][0] + by * uniq[0][1]
+                if denom > 0.25:
+                    sc = TERRAIN_CUTOUT_SKIRT_OFFSET_M / denom
+                    return (bx * sc, by * sc)
+            return (nx * TERRAIN_CUTOUT_SKIRT_OFFSET_M, ny * TERRAIN_CUTOUT_SKIRT_OFFSET_M)
+
+        for qa, qb, p0, p1, nx, ny in skirt_edges:
+            ox0, oy0 = _skirt_bot_offset(qa, nx, ny)
+            ox1, oy1 = _skirt_bot_offset(qb, nx, ny)
+            b0 = (p0[0] + ox0, p0[1] + oy0, p0[2] - TERRAIN_CUTOUT_SKIRT_DEPTH_M)
+            b1 = (p1[0] + ox1, p1[1] + oy1, p1[2] - TERRAIN_CUTOUT_SKIRT_DEPTH_M)
+            uvs = [
+                ((p0[0] * 4.0 + 0.5) * inv_hn, (p0[1] * 4.0 + 0.5) * inv_wn),
+                ((b0[0] * 4.0 + 0.5) * inv_hn, (b0[1] * 4.0 + 0.5) * inv_wn),
+                ((b1[0] * 4.0 + 0.5) * inv_hn, (b1[1] * 4.0 + 0.5) * inv_wn),
+                ((p1[0] * 4.0 + 0.5) * inv_hn, (p1[1] * 4.0 + 0.5) * inv_wn),
+            ]
+            md.add_face((p0, b0, b1, p1), uvs, mat_t)
     return md
 
 

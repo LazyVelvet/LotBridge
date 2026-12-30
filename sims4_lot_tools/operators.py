@@ -38,7 +38,6 @@ from .prefs import (
     mods_cache_path,
     mods_root as prefs_mods_root,
     scan_workers,
-    skip_dirs,
     use_mods as prefs_use_mods,
 )
 from .scene import (
@@ -89,7 +88,6 @@ class SIMS4_OT_ScanGame(bpy.types.Operator):
             return {'CANCELLED'}
 
         db = cache_path()
-        skip = skip_dirs()
         workers = scan_workers()
         m_root = prefs_mods_root()
         do_mods = bool(m_root and os.path.isdir(m_root))
@@ -120,7 +118,6 @@ class SIMS4_OT_ScanGame(bpy.types.Operator):
                 st["stats"] = build_index_cache(
                     root,
                     db,
-                    skip_dirs=skip,
                     use_extra_dlc=False,
                     extra_dlc_dir="",
                     max_workers=workers,

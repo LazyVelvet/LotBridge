@@ -42,6 +42,7 @@ from .scene import (
     redraw_all,
     set_active_lot,
     sync_grid_panel,
+    sync_wall_top_caps,
 )
 
 TAG_CAT = "sims4_cat"
@@ -186,6 +187,20 @@ def _create_blender_mesh_object(md: MeshData, base: str, col, mat_mgr: MaterialM
                 cuv_layer = me.uv_layers.new(name="CutoutUV")
                 cuv_layer.data.foreach_set("uv", flat_cuv)
 
+        if md.atlas_uvs and len(md.atlas_uvs) == len(md.faces):
+            n_loops = len(me.loops)
+            try:
+                flat_auv = np.asarray(md.atlas_uvs, dtype=np.float32).reshape(-1)
+            except ValueError:
+                flat_auv = np.fromiter(
+                    (c for face_uv in md.atlas_uvs for uv in face_uv for c in uv),
+                    dtype=np.float32,
+                    count=n_loops * 2,
+                )
+            if len(flat_auv) == n_loops * 2:
+                auv_layer = me.uv_layers.new(name="UVAtlas")
+                auv_layer.data.foreach_set("uv", flat_auv)
+
         if flat_col is not None:
             col_attr = me.color_attributes.new(name="Color0", type='FLOAT_COLOR', domain='CORNER')
             col_attr.data.foreach_set("color", flat_col)
@@ -193,6 +208,8 @@ def _create_blender_mesh_object(md: MeshData, base: str, col, mat_mgr: MaterialM
         me.update()
     obj = bpy.data.objects.new(name=obj_name, object_data=me)
     obj[TAG_CAT] = md.category
+    if md.category in ("wall_top_caps", "wall_top_caps_open"):
+        obj["sims4_level"] = int(md.level)
     col.objects.link(obj)
     if md.category == "ceilings":
         show = bool(getattr(bpy.context.scene, "sims4_show_ceilings", True))
@@ -327,6 +344,7 @@ def iter_import_blueprint(
         lot_col[PROP_LABELS] = order
         ensure_lot_title(bpy.context, base)
         set_active_lot(bpy.context, base)
+        sync_wall_top_caps(bpy.context, lot_col)
 
     try:
         t_p0 = time.perf_counter()
@@ -442,8 +460,11 @@ def iter_import_blueprint(
                 use_trims = ctx.on("trims") or ctx.on("fnd_trims") or ctx.on("plat_trims")
                 found_md, plat_md = build_foundations_and_platforms(lot, lv, use_trims=use_trims)
                 floors_md, ceil_md = build_floors_and_ceilings(lot, lv)
-                walls_md, parts_md = build_walls_and_partitions(lot, lv, cut_openings=ctx.on("openings"))
-                batch = [md for md in (found_md, plat_md, floors_md, ceil_md, walls_md, parts_md) if md and not md.is_empty()]
+                walls_md, parts_md, top_caps_md, top_caps_open_md = build_walls_and_partitions(lot, lv, cut_openings=ctx.on("openings"))
+                batch = [
+                    md for md in (found_md, plat_md, floors_md, ceil_md, walls_md, top_caps_md, top_caps_open_md, parts_md)
+                    if md and not md.is_empty()
+                ]
                 if lv == 0:
                     batch = _merge_l0_if_needed(batch, include)
                 emit_meshes(batch)

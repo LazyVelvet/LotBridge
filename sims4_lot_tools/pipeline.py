@@ -62,7 +62,7 @@ def _m_terrain(c: Ctx):
     "boxes",
     "Boxes (foundations, walls, floors)",
     lambda i: bool(i["walls"] or i["partitions"] or i["floors"] or i["foundation"]),
-    cats=("foundation", "platforms", "floors", "ceilings", "walls", "partitions"),
+    cats=("foundation", "platforms", "floors", "ceilings", "walls", "wall_top_caps", "wall_top_caps_open", "partitions"),
 )
 def _m_boxes(c: Ctx):
     from .geom.boxes import (
@@ -71,17 +71,27 @@ def _m_boxes(c: Ctx):
         build_walls_and_partitions,
     )
     use_trims = c.on("trims") or c.on("fnd_trims") or c.on("plat_trims")
+    floors_by_lvl = {}
     for lvl in c.levels:
         found_md, plat_md = build_foundations_and_platforms(c.lot, lvl, use_trims=use_trims)
         c.add("foundation", found_md)
         c.add("platforms", plat_md)
 
         floors_md, ceil_md = build_floors_and_ceilings(c.lot, lvl)
+        floors_by_lvl[lvl] = floors_md
         c.add("floors", floors_md)
         c.add("ceilings", ceil_md)
 
-        walls_md, parts_md = build_walls_and_partitions(c.lot, lvl, cut_openings=c.on("openings"))
+    for lvl in c.levels:
+        walls_md, parts_md, top_caps_md, top_caps_open_md = build_walls_and_partitions(
+            c.lot,
+            lvl,
+            cut_openings=c.on("openings"),
+            floors_above_md=floors_by_lvl.get(lvl + 1),
+        )
         c.add("walls", walls_md)
+        c.add("wall_top_caps", top_caps_md)
+        c.add("wall_top_caps_open", top_caps_open_md)
         c.add("partitions", parts_md)
 
 

@@ -16,7 +16,6 @@ from .core.dst import (
     decode_dds_rgba_mip0,
     default_mods_dds_dir,
     ensure_dds_cached,
-    extract_ridge_strip_rgba,
     prefetch_dds_cache,
 )
 from .geom.terrain import TERRAIN_PAINT_MAX_LAYERS, TERRAIN_PAINT_UV_SCALE, compute_terrain_paint_weights
@@ -330,6 +329,156 @@ def _make_s4_material(
     return mat
 
 
+def _make_roof_material(
+    name: str,
+    diff_image: Optional[bpy.types.Image],
+    ridge_image: Optional[bpy.types.Image],
+    diffuse_uv_scale: Tuple[float, float],
+    alpha_threshold: float,
+    tint: Tuple[float, float, float],
+    double_sided: bool,
+    transparency: float,
+    has_blend_alpha: bool = False,
+) -> bpy.types.Material:
+    mat = bpy.data.materials.get(name)
+    if mat is None:
+        mat = bpy.data.materials.new(name=name)
+        mark_ours(mat)
+
+    mat.diffuse_color = (tint[0], tint[1], tint[2], 1.0)
+    mat.roughness = 0.7
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    out.location = (760.0, 0.0)
+
+    du = float(diffuse_uv_scale[0]) if abs(float(diffuse_uv_scale[0])) > 1e-6 else 1.0
+    dv = float(diffuse_uv_scale[1]) if abs(float(diffuse_uv_scale[1])) > 1e-6 else 1.0
+
+    color_sock = None
+    alpha_sock = None
+
+    if diff_image is not None:
+        uv_map = nt.nodes.new("ShaderNodeUVMap")
+        uv_map.uv_map = "UVMap"
+        uv_map.location = (-1040.0, 160.0)
+
+        map_d = nt.nodes.new("ShaderNodeMapping")
+        map_d.vector_type = 'POINT'
+        map_d.inputs["Location"].default_value = (0.0, 1.0, 0.0)
+        map_d.inputs["Scale"].default_value = (du, -dv, 1.0)
+        map_d.location = (-840.0, 160.0)
+        nt.links.new(uv_map.outputs["UV"], map_d.inputs["Vector"])
+
+        diff_tex = nt.nodes.new("ShaderNodeTexImage")
+        diff_tex.image = diff_image
+        diff_tex.interpolation = 'Linear'
+        diff_tex.extension = 'REPEAT'
+        diff_tex.location = (-620.0, 160.0)
+        nt.links.new(map_d.outputs["Vector"], diff_tex.inputs["Vector"])
+        color_sock = diff_tex.outputs["Color"]
+        alpha_sock = diff_tex.outputs["Alpha"]
+
+    if ridge_image is not None:
+        uv_atlas = nt.nodes.new("ShaderNodeUVMap")
+        uv_atlas.uv_map = "UVAtlas"
+        uv_atlas.location = (-1040.0, -180.0)
+
+        map_r = nt.nodes.new("ShaderNodeMapping")
+        map_r.vector_type = 'POINT'
+        map_r.inputs["Location"].default_value = (0.0, 1.0, 0.0)
+        map_r.inputs["Scale"].default_value = (1.0, -1.0, 1.0)
+        map_r.location = (-840.0, -180.0)
+        nt.links.new(uv_atlas.outputs["UV"], map_r.inputs["Vector"])
+
+        ridge_tex = nt.nodes.new("ShaderNodeTexImage")
+        ridge_tex.image = ridge_image
+        ridge_tex.interpolation = 'Linear'
+        ridge_tex.extension = 'EXTEND'
+        ridge_tex.location = (-620.0, -180.0)
+        nt.links.new(map_r.outputs["Vector"], ridge_tex.inputs["Vector"])
+
+        if color_sock is not None:
+            mix_rgb = nt.nodes.new("ShaderNodeMixRGB")
+            mix_rgb.blend_type = 'MIX'
+            mix_rgb.location = (-340.0, 40.0)
+            nt.links.new(ridge_tex.outputs["Alpha"], mix_rgb.inputs["Fac"])
+            nt.links.new(color_sock, mix_rgb.inputs["Color1"])
+            nt.links.new(ridge_tex.outputs["Color"], mix_rgb.inputs["Color2"])
+            color_sock = mix_rgb.outputs["Color"]
+        else:
+            color_sock = ridge_tex.outputs["Color"]
+            alpha_sock = ridge_tex.outputs["Alpha"]
+
+    col_x = -160.0
+    if color_sock is not None and tint != (1.0, 1.0, 1.0):
+        mul = nt.nodes.new("ShaderNodeVectorMath")
+        mul.operation = 'MULTIPLY'
+        mul.inputs[1].default_value = tint
+        mul.location = (col_x, 40.0)
+        nt.links.new(color_sock, mul.inputs[0])
+        color_sock = mul.outputs["Vector"]
+        col_x += 180.0
+
+    shaded = _add_sun_shade_nodes(nt, color_sock, tint, base_x=col_x, base_y=80.0)
+    emis = nt.nodes.new("ShaderNodeEmission")
+    emis.inputs["Strength"].default_value = 1.0
+    emis.location = (280.0, 40.0)
+    nt.links.new(shaded, emis.inputs["Color"])
+
+    is_explicit_clip = alpha_threshold > 0.0
+    is_blend = bool(has_blend_alpha) and (diff_image is not None) and (not is_explicit_clip)
+    if is_blend:
+        mix = nt.nodes.new("ShaderNodeMixShader")
+        mix.location = (520.0, 0.0)
+        trans = nt.nodes.new("ShaderNodeBsdfTransparent")
+        trans.location = (280.0, -120.0)
+        if alpha_sock is not None:
+            if transparency < 0.99:
+                mul_a = nt.nodes.new("ShaderNodeMath")
+                mul_a.operation = 'MULTIPLY'
+                mul_a.inputs[1].default_value = transparency
+                mul_a.location = (80.0, -200.0)
+                nt.links.new(alpha_sock, mul_a.inputs[0])
+                nt.links.new(mul_a.outputs["Value"], mix.inputs["Fac"])
+            else:
+                nt.links.new(alpha_sock, mix.inputs["Fac"])
+        else:
+            mix.inputs["Fac"].default_value = max(0.0, min(1.0, transparency))
+        nt.links.new(trans.outputs["BSDF"], mix.inputs[1])
+        nt.links.new(emis.outputs["Emission"], mix.inputs[2])
+        nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
+        mat.blend_method = 'BLEND'
+    elif is_explicit_clip and alpha_sock is not None:
+        mix = nt.nodes.new("ShaderNodeMixShader")
+        mix.location = (520.0, 0.0)
+        trans = nt.nodes.new("ShaderNodeBsdfTransparent")
+        trans.location = (280.0, -120.0)
+        gt = nt.nodes.new("ShaderNodeMath")
+        gt.operation = 'GREATER_THAN'
+        gt.inputs[1].default_value = max(0.05, min(0.95, alpha_threshold))
+        gt.location = (80.0, -200.0)
+        nt.links.new(alpha_sock, gt.inputs[0])
+        nt.links.new(gt.outputs["Value"], mix.inputs["Fac"])
+        nt.links.new(trans.outputs["BSDF"], mix.inputs[1])
+        nt.links.new(emis.outputs["Emission"], mix.inputs[2])
+        nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
+        mat.blend_method = 'CLIP'
+        mat.alpha_threshold = max(0.05, min(0.95, alpha_threshold))
+    else:
+        nt.links.new(emis.outputs["Emission"], out.inputs["Surface"])
+        mat.blend_method = 'OPAQUE'
+
+    mat.use_backface_culling = False if (is_explicit_clip or double_sided) else True
+    try:
+        mat.shadow_method = 'CLIP' if (is_explicit_clip and alpha_sock is not None) else 'NONE'
+    except Exception:
+        pass
+    return mat
+
+
 def _srgb_to_linear_np(arr):
     import numpy as np
     c = np.clip(arr, 0.0, 1.0)
@@ -426,7 +575,6 @@ def _bake_overflow_terrain_rgba(wn: int, hn: int, overflow_items: list, max_dim:
     gx4_1d = vs * float(wn) - 0.5
     gz4, gx4 = np.meshgrid(gz4_1d, gx4_1d)  # shape (oh, ow)
 
-    # LotPaint VS #24331: u_dx = Y_bl * 0.5 = gx4 * 0.125, v_dx = X_bl * 0.5 = gz4 * 0.125
     u_dx = gx4 * np.float32(0.125)
     v_dx = gz4 * np.float32(0.125)
 
@@ -491,7 +639,6 @@ def _make_terrain_paint_material(
     out = nt.nodes.new("ShaderNodeOutputMaterial")
     out.location = (1150.0, 0.0)
 
-    # VS #24331: o2.xy = (x_ts4, z_ts4) * 0.5; Blender (X_bl=z_ts4, Y_bl=x_ts4, V_bl=1-V_dx):
     # u = Y_bl * 0.5, v = 1.0 - X_bl * 0.5  <=>  T(0,1,0) * Rz(-90°) * S(0.5,0.5,0) * (X_bl, Y_bl, Z_bl).
     tc = nt.nodes.new("ShaderNodeTexCoord")
     tc.location = (-1100.0, 220.0)
@@ -794,7 +941,6 @@ class MaterialManager:
         self._images: Dict[str, Optional[bpy.types.Image]] = {}
         self._nc_images: Dict[str, Optional[bpy.types.Image]] = {}
         self._cutout_images: Dict[str, Optional[bpy.types.Image]] = {}
-        self._ridge_images: Dict[str, Optional[bpy.types.Image]] = {}
         self._alpha_cache: Dict[str, bool] = {}
         self._semi_alpha_cache: Dict[str, bool] = {}
         self._failed_dst: set = set()
@@ -836,7 +982,6 @@ class MaterialManager:
         self._images.clear()
         self._nc_images.clear()
         self._cutout_images.clear()
-        self._ridge_images.clear()
         self._alpha_cache.clear()
         self._semi_alpha_cache.clear()
         self._dds_paths.clear()
@@ -952,12 +1097,17 @@ class MaterialManager:
                 if c_inst and (c_inst, None) not in seen:
                     seen.add((c_inst, None))
                     reqs.append((c_inst, None))
-            elif tag == "s4_ridge" and len(key) >= 4:
+            elif tag == "s4_roof_mat" and len(key) >= 11:
                 inst = int(key[1]) & 0xFFFFFFFFFFFFFFFF
-                grp = int(key[2]) or None
+                grp = int(key[7]) or None
+                r_inst = int(key[8]) & 0xFFFFFFFFFFFFFFFF
+                r_grp = int(key[9]) or None
                 if inst and (inst, grp) not in seen:
                     seen.add((inst, grp))
                     reqs.append((inst, grp))
+                if r_inst and (r_inst, r_grp) not in seen:
+                    seen.add((r_inst, r_grp))
+                    reqs.append((r_inst, r_grp))
             elif tag == "s4_water" and len(key) >= 16:
                 for ti, tg in ((key[2], key[3]), (key[4], key[5]), (key[6], key[7])):
                     inst = int(ti) & 0xFFFFFFFFFFFFFFFF
@@ -1037,64 +1187,6 @@ class MaterialManager:
         except Exception as e:
             print(f"[sims4] failed to load DDS {dds_path}: {e}")
             self._images[norm_key] = None
-            self.stats["tex_missing"] += 1
-            return None
-
-    def _get_ridge_strip_image(self, ridge_inst: int, ridge_grp: int = 0) -> Optional[bpy.types.Image]:
-        if not ridge_inst:
-            return None
-        inst = int(ridge_inst) & 0xFFFFFFFFFFFFFFFF
-        self.stats["tex_requested"] += 1
-        dds_path = self._resolve_dds_path(inst, ridge_grp)
-        if not dds_path:
-            self.stats["tex_missing"] += 1
-            return None
-
-        norm_key = os.path.normcase(os.path.abspath(dds_path))
-        if norm_key in self._ridge_images:
-            return self._ridge_images[norm_key]
-
-        img_name = self._img_cache_name("s4_ridge", inst, dds_path)
-        existing = bpy.data.images.get(img_name)
-        if existing is not None:
-            self._ridge_images[norm_key] = existing
-            return existing
-
-        img = None
-        try:
-            with open(dds_path, "rb") as f:
-                dds_bytes = f.read()
-            rgba = decode_dds_rgba_mip0(dds_bytes)
-            if rgba is None:
-                self._ridge_images[norm_key] = None
-                self.stats["tex_missing"] += 1
-                return None
-            strip, _x0, _x1 = extract_ridge_strip_rgba(rgba)
-            sh, sw = int(strip.shape[0]), int(strip.shape[1])
-            img = bpy.data.images.new(img_name, sw, sh, alpha=False)
-            try:
-                img.colorspace_settings.name = "sRGB"
-            except Exception:
-                pass
-            flat = (strip[::-1].astype("float32") / 255.0).ravel()
-            img.pixels.foreach_set(flat)
-            try:
-                img.pack()
-            except Exception:
-                pass
-            mark_ours(img)
-            self._ridge_images[norm_key] = img
-            self.stats["tex_loaded"] += 1
-            if self._is_mod_dds_path(dds_path):
-                self.stats["cc_tex_loaded"] += 1
-            return img
-        except Exception:
-            if img is not None:
-                try:
-                    bpy.data.images.remove(img)
-                except Exception:
-                    pass
-            self._ridge_images[norm_key] = None
             self.stats["tex_missing"] += 1
             return None
 
@@ -1210,25 +1302,50 @@ class MaterialManager:
             self.stats["water_mats_created"] += 1
             return mat
 
-        if isinstance(key, tuple) and key and key[0] == "s4_ridge" and len(key) >= 4:
-            ridge_inst, ridge_grp, tint = key[1:4]
-            cache_k = ("s4_ridge", int(ridge_inst), tuple(tint))
+        if isinstance(key, tuple) and key and key[0] == "s4_roof_mat" and len(key) >= 11:
+            (
+                diffuse_inst, shader_hash, alpha_threshold, tint, double_sided,
+                transparency, diffuse_grp, ridge_inst, ridge_grp, diff_uv_scale,
+            ) = key[1:11]
+            du, dv = float(diff_uv_scale[0]), float(diff_uv_scale[1])
+            cache_k = (
+                "s4_roof_mat",
+                int(diffuse_inst),
+                int(shader_hash),
+                round(float(alpha_threshold), 3),
+                tuple(tint),
+                int(double_sided),
+                round(float(transparency), 3),
+                int(diffuse_grp),
+                int(ridge_inst),
+                int(ridge_grp),
+                (round(du, 4), round(dv, 4)),
+            )
             mat = self._cache.get(cache_k)
             if mat is not None:
                 return mat
-            img = self._get_ridge_strip_image(int(ridge_inst), int(ridge_grp))
+            diff_img = self._get_image(int(diffuse_inst), int(diffuse_grp)) if diffuse_inst else None
+            ridge_img = self._get_image(int(ridge_inst), int(ridge_grp)) if ridge_inst else None
+            has_blend = False
+            if diff_img is not None and alpha_threshold <= 0.0:
+                if transparency < 0.99:
+                    has_blend = True
+                else:
+                    fp = self._dds_paths.get(int(diffuse_inst) & 0xFFFFFFFFFFFFFFFF, "")
+                    alpha_key = os.path.normcase(os.path.abspath(fp)) if fp else ""
+                    has_blend = bool(self._alpha_cache.get(alpha_key, False))
             t_tag = f"{int(round(tint[0]*100)):03d}{int(round(tint[1]*100)):03d}{int(round(tint[2]*100)):03d}"
-            mat_name = f"S4_ridge_{int(ridge_inst):016x}_{t_tag}"
-            mat = _make_s4_material(
+            mat_name = f"S4_roof_{int(diffuse_inst):016x}_{int(ridge_inst):016x}_{t_tag}"
+            mat = _make_roof_material(
                 mat_name,
-                img,
-                FNV_ROOF,
-                0.0,
+                diff_img,
+                ridge_img,
+                (du, dv),
+                float(alpha_threshold),
                 tuple(tint),
-                True,
-                1.0,
-                use_vcol=False,
-                has_blend_alpha=False,
+                bool(double_sided),
+                float(transparency),
+                has_blend_alpha=has_blend,
             )
             self._cache[cache_k] = mat
             self.stats["mats_created"] += 1
@@ -1337,6 +1454,8 @@ class MaterialManager:
             if kind == "ceilings":
                 mat["sims4_ceiling"] = 1
                 mat.use_backface_culling = bool(getattr(bpy.context.scene, "sims4_ceiling_backface", True))
+            elif kind in ("roofs", "roof_underside"):
+                mat.use_backface_culling = True
         self._cache[key] = mat
         return mat
 

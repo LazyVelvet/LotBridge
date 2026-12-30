@@ -4,6 +4,8 @@ import math
 from collections import defaultdict
 from typing import Dict, List, Optional, Set, Tuple
 
+import numpy as np
+
 from ..config import WALL_HALF_THICK
 from .mesh_data import MeshData, cwal_edge_u_range, cwal_tag_for_height, s4_mat_key, wall_uv
 
@@ -15,6 +17,12 @@ STEP_D = 0.25
 CAT_CRAL = 0x1C1CF1F7
 RAIL_WALL_EPS = 1.1920929e-7
 RAIL_WALL_TOL = 0.025
+FLARE_EXP = 1.5
+FLARE_SIDE_OFFSET = 0.5
+FLARE_SIDE_MIN = 0.25
+SIDE_PAIR_RIGHT_OFFSET = 0.8
+RAIL_EDGE_MICRO_OFFSET = 0.002
+RAIL_SHEAR_Y_CUTOFF = {4: 0.6, 2: 0.3, 1: 0.95}
 
 
 def _railing_height(height_idx: int) -> float:
@@ -35,6 +43,107 @@ def _wall_blocks_railing(wall_span: Tuple[float, float], rail_top_y: float) -> b
     return (w_bot <= rail_top_y + RAIL_WALL_EPS) and (rail_top_y - RAIL_WALL_TOL <= w_top)
 
 
+def _stair_flare_params(st: dict, n_segs: int, seg_i: int) -> Tuple[float, float, float, float, int, int, int]:
+    f_extra = st.get("f_extra") or (0.0, 0.0, 0.0, 0.0)
+    bot_right = float(f_extra[0]) if len(f_extra) > 0 else 0.0
+    bot_left = float(f_extra[1]) if len(f_extra) > 1 else 0.0
+    top_right = float(f_extra[2]) if len(f_extra) > 2 else 0.0
+    top_left = float(f_extra[3]) if len(f_extra) > 3 else 0.0
+    flare_side_steps = int(st.get("flare_side_steps", 0)) & 0xFF
+
+    if n_segs > 1:
+        if seg_i < n_segs - 1:
+            bot_right = 0.0
+            bot_left = 0.0
+        if seg_i != 0:
+            top_right = 0.0
+            top_left = 0.0
+
+    segs = st.get("segs") or ()
+    seg = segs[seg_i] if 0 <= seg_i < len(segs) else ()
+    top_flare_steps = (int(seg[2]) & 0x3FF) if len(seg) >= 3 else 0
+    bot_flare_steps = (int(seg[3]) & 0x3FF) if len(seg) >= 4 else 0
+    return (top_right, top_left, bot_right, bot_left, flare_side_steps, top_flare_steps, bot_flare_steps)
+
+
+def _flare_curve(
+    step_idx_from_top: int,
+    n_steps: int,
+    top_w: float,
+    bot_w: float,
+    top_flare_steps: int,
+    bot_flare_steps: int,
+) -> float:
+    if step_idx_from_top < 0 or step_idx_from_top >= n_steps:
+        return 0.0
+    if step_idx_from_top < top_flare_steps:
+        if top_w > RAIL_WALL_EPS and top_flare_steps != 0:
+            if top_flare_steps == 1:
+                return top_w
+            t = float(top_flare_steps - step_idx_from_top - 1) / float(top_flare_steps - 1)
+            return math.pow(t, FLARE_EXP) * top_w
+        return 0.0
+    bot_start = n_steps - bot_flare_steps
+    if step_idx_from_top >= bot_start and bot_w > RAIL_WALL_EPS and bot_flare_steps != 0:
+        if bot_flare_steps == 1:
+            return bot_w
+        t = float(step_idx_from_top - n_steps + bot_flare_steps) / float(bot_flare_steps - 1)
+        return math.pow(t, FLARE_EXP) * bot_w
+    return 0.0
+
+
+def _flare_side_bonus(
+    step_idx_from_top: int,
+    n_steps: int,
+    flare_side_steps: int,
+    bot_flare_steps: int,
+    flare_val: float,
+) -> float:
+    if step_idx_from_top < n_steps - bot_flare_steps:
+        return 0.0
+    if flare_side_steps <= (n_steps - step_idx_from_top - 1):
+        return 0.0
+    if flare_val < FLARE_SIDE_MIN:
+        return 0.0
+    return FLARE_SIDE_OFFSET
+
+
+def _flare_offset(
+    st: dict,
+    n_segs: int,
+    seg_i: int,
+    step_idx_from_top: int,
+    n_steps: int,
+    is_left: bool,
+    with_side_bonus: bool = False,
+) -> float:
+    top_r, top_l, bot_r, bot_l, flare_side_steps, top_fs, bot_fs = _stair_flare_params(st, n_segs, seg_i)
+    top_w, bot_w = (top_l, bot_l) if is_left else (top_r, bot_r)
+    val = _flare_curve(step_idx_from_top, n_steps, top_w, bot_w, top_fs, bot_fs)
+    if with_side_bonus:
+        val += _flare_side_bonus(step_idx_from_top, n_steps, flare_side_steps, bot_fs, val)
+    return val
+
+
+def _step_in_flare_zone(
+    st: dict,
+    n_segs: int,
+    seg_i: int,
+    step_idx_from_top: int,
+    n_steps: int,
+    is_left: bool,
+) -> bool:
+    if step_idx_from_top < 0 or step_idx_from_top >= n_steps:
+        return False
+    top_r, top_l, bot_r, bot_l, _, top_fs, bot_fs = _stair_flare_params(st, n_segs, seg_i)
+    top_w, bot_w = (top_l, bot_l) if is_left else (top_r, bot_r)
+    if step_idx_from_top < top_fs:
+        return top_w > RAIL_WALL_EPS
+    if step_idx_from_top >= n_steps - bot_fs:
+        return bot_w > RAIL_WALL_EPS
+    return False
+
+
 def _dir_basis(d_idx: int) -> Tuple[float, float, float, float]:
     d = int(d_idx) & 7
     fx, fz = DIR_DX[d], DIR_DZ[d]
@@ -47,8 +156,8 @@ def _dir_basis(d_idx: int) -> Tuple[float, float, float, float]:
 
 
 def _stair_collection_level(lot, st: dict) -> int:
-    b6b = int(st.get("level_delta", 0))
-    lvl = b6b
+    bot_lvl = int(st.get("level_delta", 0))
+    lvl = bot_lvl
     if lvl < lot.min_level:
         lvl = lot.min_level
     elif lvl > lot.max_level:
@@ -56,8 +165,6 @@ def _stair_collection_level(lot, st: dict) -> int:
     return lvl
 
 
-# =============================================================================
-# =============================================================================
 
 def compute_stair_layout(st: dict) -> Optional[dict]:
     segs = st.get("segs") or []
@@ -193,8 +300,6 @@ def compute_stair_layout(st: dict) -> Optional[dict]:
     }
 
 
-# =============================================================================
-# =============================================================================
 
 STAIR_CUTOUT_HEADROOM = 2.0
 STAIR_CUTOUT_TOL = 0.1
@@ -363,7 +468,13 @@ def get_stair_cutout_cells(lot, level: int) -> Set[Tuple[int, int]]:
                 cand_cells, W, H,
             )
         if bot_lvl < 0:
-            cells.update(cand_cells)
+            for gx, gz in cand_cells:
+                hr = _stair_height_range_on_cell(layout, gx, gz)
+                if hr is None:
+                    continue
+                _stair_min, stair_max = hr
+                if (stair_top_y - stair_max) - tol < headroom:
+                    cells.add((gx, gz))
             continue
         for gx, gz in cand_cells:
             hr = _stair_height_range_on_cell(layout, gx, gz)
@@ -396,8 +507,6 @@ def get_stair_cutout_cells(lot, level: int) -> Set[Tuple[int, int]]:
     return cells
 
 
-# =============================================================================
-# =============================================================================
 
 def _append_modl_instance(
     md: MeshData,
@@ -407,6 +516,8 @@ def _append_modl_instance(
     sx: float = 1.0, sy: float = 1.0, sz: float = 1.0,
     mat_key: tuple = ("stairs",),
     extra_w: float = 0.0,
+    shear_dx: float = 0.0,
+    shear_y_cutoff: float = 0.0,
 ):
     if not meshes:
         return
@@ -414,6 +525,20 @@ def _append_modl_instance(
     verts_append = md.verts.append
     faces_append = md.faces.append
     mk_append = md.mat_keys.append
+
+    use_shear = abs(shear_dx) > 0.0
+    min_x = max_x = min_z = max_z = span_x = span_z = 0.0
+    if use_shear:
+        non_empty = [it[0] for it in meshes if it[0] is not None and len(it[0]) > 0]
+        if non_empty:
+            min_x = min(float(v[:, 0].min()) * sx for v in non_empty)
+            max_x = max(float(v[:, 0].max()) * sx for v in non_empty)
+            min_z = min(float(v[:, 2].min()) * sz for v in non_empty)
+            max_z = max(float(v[:, 2].max()) * sz for v in non_empty)
+            span_x = max_x - min_x
+            span_z = max_z - min_z
+        if span_x <= 1e-6 or span_z <= 1e-6:
+            use_shear = False
 
     for item in meshes:
         if len(item) >= 5:
@@ -433,6 +558,13 @@ def _append_modl_instance(
             if has_uv:
                 uv_work = uvs.copy()
                 uv_work[:, 0] = uv_work[:, 0] - (cr * cg) * extra_w
+        if use_shear:
+            tx = np.clip((lx - min_x) / span_x, 0.0, 1.0)
+            tz = np.clip((lz - min_z) / span_z, 0.0, 1.0)
+            tx_pow = tx * np.sqrt(tx)
+            denom = max(1.0 - shear_y_cutoff, 1e-6)
+            ramp = np.maximum(tz - shear_y_cutoff, 0.0) / denom
+            lx = min_x + tx_pow * span_x + shear_dx * (1.0 - ramp)
         wx = px + rx * lx + fx * lz
         wy = py + ly
         wz = pz + rz * lx + fz * lz
@@ -533,23 +665,21 @@ def _place_landing_rect(
         _append_box_ts4(md, px, ey, pz, fx, fz, rx, rz, 0.0, w_f, -STEP_H, 0.0, -d_f, 0.0, mat_key=mat_key)
 
 
-# =============================================================================
-# =============================================================================
 
 def _railing_seg_range(layout: dict, seg_i: int) -> Optional[Tuple[int, int]]:
     st = layout["st"]
     tot = layout["tot_steps"]
-    u80 = int(st.get("u80", 0))
-    u82 = int(st.get("u82", 0))
-    if u80 == 0 and u82 == 0 and tot > 1:
-        u82 = tot - 1
+    rail_start_step = int(st.get("rail_start_step", 0))
+    rail_end_step = int(st.get("rail_end_step", 0))
+    if rail_start_step == 0 and rail_end_step == 0 and tot > 1:
+        rail_end_step = tot - 1
     seg = layout["segments"][seg_i]
     base = seg["step_start_from_bot"]
     steps = seg["steps"]
     if steps <= 0:
         return None
-    lo_g = max(base, u80)
-    hi_g = min(base + steps - 1, u82)
+    lo_g = max(base, rail_start_step)
+    hi_g = min(base + steps - 1, rail_end_step)
     if lo_g > hi_g:
         return None
     return (lo_g - base, hi_g - base)
@@ -574,10 +704,10 @@ def _build_railing_slot(
     w_f = layout["w_f"]
     st = layout["st"]
     tot = layout["tot_steps"]
-    u80 = int(st.get("u80", 0))
-    u82 = int(st.get("u82", 0))
-    if u80 == 0 and u82 == 0 and tot > 1:
-        u82 = tot - 1
+    rail_start_step = int(st.get("rail_start_step", 0))
+    rail_end_step = int(st.get("rail_end_step", 0))
+    if rail_start_step == 0 and rail_end_step == 0 and tot > 1:
+        rail_end_step = tot - 1
 
     rv = int(rail_cat.mat_variant) & 0xFFFFFFFF
     m_step1 = catalogs.get_best_modl_meshes(rail_cat.modls[0], variant_hash=rv) if rail_cat.modls[0][2] else []
@@ -599,13 +729,14 @@ def _build_railing_slot(
         elif is_newel and not prev[7]:
             posts_to_place[key] = (px, py, pz, fx, fz, rx, rz, True)
 
-    side_offsets: List[float] = []
+    sides_info: List[Tuple[bool, float]] = []
     if has_rail_r:
-        side_offsets.append(w_f * 0.5)
+        sides_info.append((False, 1.0))
     if has_rail_l:
-        side_offsets.append(-w_f * 0.5)
+        sides_info.append((True, -1.0))
 
     segs = layout["segments"]
+    n_segs = len(segs)
 
     for seg in reversed(segs):
         seg_i = seg["seg_i"]
@@ -621,13 +752,22 @@ def _build_railing_slot(
         fx, fz, rx, rz = seg["fx"], seg["fz"], seg["rx"], seg["rz"]
         seg_bot_y = seg["bot_y"]
 
-        for off_r in side_offsets:
+        for is_left, sign_r in sides_info:
             step_idx = lo
             while step_idx <= hi:
                 rem = hi - step_idx + 1
+                s_from_top_cur = (steps - step_idx - 1) if step_idx < steps else 0
                 if rem >= 4 and (m_step4 or m_mid4):
-                    chunk = 4
-                    m_end, m_mid = m_step4, m_mid4
+                    s_from_top_end = (steps - (step_idx + 4) - 1) if (step_idx + 4) < steps else 0
+                    if (
+                        _step_in_flare_zone(st, n_segs, seg_i, s_from_top_cur, steps, is_left)
+                        or _step_in_flare_zone(st, n_segs, seg_i, s_from_top_end, steps, is_left)
+                    ):
+                        chunk = 2
+                        m_end, m_mid = m_step2, m_mid2
+                    else:
+                        chunk = 4
+                        m_end, m_mid = m_step4, m_mid4
                 elif rem >= 2 and (m_step2 or m_mid2):
                     chunk = 2
                     m_end, m_mid = m_step2, m_mid2
@@ -641,28 +781,70 @@ def _build_railing_slot(
                 else:
                     use_m = m_mid
 
+                sec_flare = _flare_offset(st, n_segs, seg_i, s_from_top_cur, steps, is_left)
+                off_r = sign_r * (w_f * 0.5 - RAIL_EDGE_MICRO_OFFSET + sec_flare)
+
+                is_top_seg_end = bool(is_top_end and seg_i == 0)
+                end_step = hi if is_top_seg_end else (step_idx + chunk)
+                s_from_top_shear_end = (steps - end_step - 1) if end_step < steps else 0
+                end_flare = _flare_offset(st, n_segs, seg_i, s_from_top_shear_end, steps, is_left)
+                shear_dx = sign_r * (end_flare - sec_flare)
+                shear_y_cutoff = RAIL_SHEAR_Y_CUTOFF.get(chunk, 0.0) if is_top_seg_end else 0.0
+
                 ry = seg_bot_y + step_idx * STEP_H
                 rf = (steps - step_idx) * STEP_D
                 rpx = cx + rx * off_r + fx * rf
                 rpz = cz + rz * off_r + fz * rf
                 if use_m:
-                    _append_modl_instance(rails_md, use_m, rpx, ry, rpz, fx, fz, rx, rz, 1.0, 1.0, 1.0, mat_key=("railings",))
+                    _append_modl_instance(
+                        rails_md, use_m, rpx, ry, rpz, fx, fz, rx, rz, 1.0, 1.0, 1.0,
+                        mat_key=("railings",),
+                        shear_dx=shear_dx,
+                        shear_y_cutoff=shear_y_cutoff,
+                    )
                 step_idx += chunk
 
+            bot_s_from_top = (steps - lo - 1) if lo < steps else 0
+            bot_flare = _flare_offset(st, n_segs, seg_i, bot_s_from_top, steps, is_left)
+            bot_off_r = sign_r * (w_f * 0.5 - RAIL_EDGE_MICRO_OFFSET + bot_flare)
             bot_rf = (steps - lo) * STEP_D
             bot_y_post = seg_bot_y + lo * STEP_H
             _add_post(
-                cx + rx * off_r + fx * bot_rf, bot_y_post, cz + rz * off_r + fz * bot_rf,
+                cx + rx * bot_off_r + fx * bot_rf, bot_y_post, cz + rz * bot_off_r + fz * bot_rf,
                 fx, fz, rx, rz,
                 is_newel=True,
             )
-            top_rf = (steps - (hi + 1)) * STEP_D
-            top_y_post = seg_bot_y + (hi + 1) * STEP_H
+            top_idx = hi + 1
+            top_s_from_top = (steps - top_idx - 1) if top_idx < steps else 0
+            top_flare = _flare_offset(st, n_segs, seg_i, top_s_from_top, steps, is_left)
+            top_off_r = sign_r * (w_f * 0.5 - RAIL_EDGE_MICRO_OFFSET + top_flare)
+            top_rf = (steps - top_idx) * STEP_D
+            top_y_post = seg_bot_y + top_idx * STEP_H
             _add_post(
-                cx + rx * off_r + fx * top_rf, top_y_post, cz + rz * off_r + fz * top_rf,
+                cx + rx * top_off_r + fx * top_rf, top_y_post, cz + rz * top_off_r + fz * top_rf,
                 fx, fz, rx, rz,
                 is_newel=False,
             )
+
+    n_landings = len(layout["landings"])
+    skip_landing = [False] * n_landings
+    clip_landing = [False] * n_landings
+    has_top = bool(layout["has_top_landing"])
+    if has_top and n_landings > 0 and rail_end_step < tot - 1:
+        skip_landing[0] = True
+    for seg_i in range(n_segs - 1):
+        ld_idx = (seg_i + 1) if has_top else seg_i
+        if ld_idx >= n_landings:
+            continue
+        rng_cur = _railing_seg_range(layout, seg_i)
+        rng_next = _railing_seg_range(layout, seg_i + 1)
+        if rng_cur is None:
+            clip_landing[ld_idx] = True
+            if rng_next is not None and rng_next[1] != segs[seg_i + 1]["steps"] - 1:
+                skip_landing[ld_idx] = True
+                clip_landing[ld_idx] = False
+        if rng_next is None:
+            skip_landing[ld_idx] = True
 
     rail_h = _railing_height(getattr(rail_cat, "height_idx", 1))
     bot_lvl = layout["bottom_lvl"]
@@ -673,34 +855,90 @@ def _build_railing_slot(
     is_single_sided = (has_rail_r != has_rail_l)
 
     if m_land:
-        for ld in layout["landings"]:
-            if ld["is_top"]:
-                if u82 < tot - 1:
-                    continue
-            else:
-                if _railing_seg_range(layout, ld["seg_before"]) is None:
-                    continue
-                if _railing_seg_range(layout, ld["seg_after"]) is None:
-                    continue
+        for ld_idx, ld in enumerate(layout["landings"]):
+            if skip_landing[ld_idx]:
+                continue
 
             cx, cz, ly = ld["cx"], ld["cz"], ld["y"]
             fx, fz, rx, rz = ld["fx"], ld["fz"], ld["rx"], ld["rz"]
             u0, u1 = ld["u0"], ld["u1"]
             v0, v1 = ld["v0"], ld["v1"]
+            turn = ld["turn"]
 
             def _uv(u: float, v: float) -> Tuple[float, float]:
                 return (cx + fx * u + rx * v, cz + fz * u + rz * v)
 
-            if ld["is_top"] and not is_single_sided:
-                for back_pt in (_uv(u0, v0), _uv(u0, v1)):
-                    bx_ts4, bz_ts4 = back_pt
+            rail_top_y = ly + rail_h
+
+            def _turn_post_blocked(px_ts4: float, pz_ts4: float) -> bool:
+                if ld["is_top"] or not bot_wall_nodes:
+                    return False
+                node = (int(round(pz_ts4)), int(round(px_ts4)))
+                for w_span in bot_wall_nodes.get(node, ()):
+                    if _wall_blocks_railing(w_span, rail_top_y):
+                        return True
+                return False
+
+            if ld["is_top"]:
+                corners = [1, 1, 0, 0]
+                newels = [False, False, False, False]
+            else:
+                corners = [1, 1, 1, 1]
+                if turn in (2, 6):
+                    newels = [True, True, False, False]
+                elif turn == 4:
+                    newels = [False, True, False, False]
+                elif turn == 12:
+                    newels = [True, False, False, False]
+                else:
+                    newels = [False, False, False, False]
+
+            if is_single_sided:
+                if ld["is_top"]:
+                    corners[0] = corners[1] = 0
+                elif has_rail_r and not has_rail_l:
+                    if turn == 4:
+                        corners = [0, 0, 0, 0]
+                    elif turn == 6:
+                        corners[2] = corners[3] = 0
+                    elif turn == 2:
+                        corners[1] = corners[2] = corners[3] = 0
+                else:
+                    if turn == 12:
+                        corners = [0, 0, 0, 0]
+                    elif turn == 2:
+                        corners[0] = 0
+                    elif turn == 6:
+                        corners[0] = corners[2] = corners[3] = 0
+
+            if clip_landing[ld_idx] and not ld["is_top"]:
+                if turn == 2:
+                    corners[1] = corners[3] = 0
+                elif turn == 4:
+                    corners[1] = corners[2] = corners[3] = 0
+                elif turn in (6, 12):
+                    corners[0] = corners[2] = corners[3] = 0
+
+            corner_pts = (
+                _uv(u0, v1),  # 0: right-back
+                _uv(u0, v0),  # 1: left-back
+                _uv(u1, v1),  # 2: right-front
+                _uv(u1, v0),  # 3: left-front
+            )
+            for ci, active_c in enumerate(corners):
+                if not active_c:
+                    continue
+                bx_ts4, bz_ts4 = corner_pts[ci]
+                if ld["is_top"]:
                     if layout["width"] > 1 and not is_slot3 and top_nodes_set is not None:
                         bnode = (int(round(bz_ts4)), int(round(bx_ts4)))
                         if bnode not in top_nodes_set:
                             continue
-                    _add_post(bx_ts4, ly, bz_ts4, fx, fz, rx, rz, is_newel=False)
+                else:
+                    if _turn_post_blocked(bx_ts4, bz_ts4):
+                        continue
+                _add_post(bx_ts4, ly, bz_ts4, fx, fz, rx, rz, is_newel=newels[ci])
 
-            turn = ld["turn"]
             if ld["is_top"]:
                 sides = [1, 0, 1, 1]
             elif ld["is_u"]:
@@ -733,17 +971,6 @@ def _build_railing_slot(
                 if not rail_inst:
                     slot_key = layout["st"].get("key_rail", (0, 0, 0))
                     rail_inst = int(slot_key[2])
-
-            rail_top_y = ly + rail_h
-
-            def _turn_post_blocked(px_ts4: float, pz_ts4: float) -> bool:
-                if ld["is_top"] or not bot_wall_nodes:
-                    return False
-                node = (int(round(pz_ts4)), int(round(px_ts4)))
-                for w_span in bot_wall_nodes.get(node, ()):
-                    if _wall_blocks_railing(w_span, rail_top_y):
-                        return True
-                return False
 
             for si, active in enumerate(sides):
                 if not active:
@@ -785,8 +1012,6 @@ def _build_railing_slot(
             _append_modl_instance(rails_md, mesh_p, px, py, pz, fx, fz, rx, rz, 1.0, 1.0, 1.0, mat_key=("railings",))
 
 
-# =============================================================================
-# =============================================================================
 
 def _stair_profile_y_at(layout: dict, x_ts4: float, z_ts4: float, tol: float = 0.18) -> Optional[float]:
     best_y: Optional[float] = None
@@ -1009,8 +1234,58 @@ def _build_stair_replace_walls(lot, level: int, layouts: List[dict], stairs_md: 
                     stairs_md.add_face((p1, p0, p3, p2), uv_pts=(uv0_b, uv1_b, uv2_b, uv3_b), mat_key=mk_w)
 
 
-# =============================================================================
-# =============================================================================
+
+def _point_in_contour(px: float, py: float, pts: list) -> bool:
+    if len(pts) < 3:
+        return False
+    inside = False
+    n = len(pts)
+    j = n - 1
+    for i in range(n):
+        xi, yi = pts[i]
+        xj, yj = pts[j]
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi + 1e-18) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _has_support_block_at_ts4(lot, level: int, x_ts4: float, z_ts4: float) -> bool:
+    px = float(z_ts4)
+    py = float(x_ts4)
+    for b in getattr(lot, "blocks", ()):
+        if b.level != level or b.kind != 0 or not b.contours:
+            continue
+        c0 = b.contours[0]
+        if len(c0.pts) < 3:
+            continue
+        xs = [p[0] for p in c0.pts]
+        ys = [p[1] for p in c0.pts]
+        if px < min(xs) or px > max(xs) or py < min(ys) or py > max(ys):
+            continue
+        if not _point_in_contour(px, py, c0.pts):
+            continue
+        if any(_point_in_contour(px, py, hole.pts) for hole in b.contours[1:]):
+            continue
+        if level == -1:
+            top_z = float(b.floor_z) + float(lot.wall_height(-1))
+            terr_z = float(lot.terrain_z_at_bl(px, py))
+            if terr_z >= top_z - 1e-3:
+                continue
+        return True
+    return False
+
+
+def _should_use_bot_modl(lot, layout: dict) -> bool:
+    if layout["bottom_lvl"] != 0:
+        return True
+    if lot is None or not layout["segments"]:
+        return False
+    last_seg = layout["segments"][-1]
+    bx = last_seg["cx"] + last_seg["fx"] * last_seg["length"]
+    bz = last_seg["cz"] + last_seg["fz"] * last_seg["length"]
+    return _has_support_block_at_ts4(lot, 0, bx, bz) or _has_support_block_at_ts4(lot, -1, bx, bz)
+
 
 def _build_single_stair(
     layout: dict,
@@ -1021,6 +1296,7 @@ def _build_single_stair(
     top_rail_nodes: Optional[Dict[int, Set[Tuple[int, int]]]] = None,
     layer0_wall_edges: Optional[Dict[int, Dict[Tuple[Tuple[int, int], Tuple[int, int]], List[Tuple[float, float]]]]] = None,
     layer0_wall_nodes: Optional[Dict[int, Dict[Tuple[int, int], List[Tuple[float, float]]]]] = None,
+    lot=None,
 ):
     st = layout["st"]
     width = layout["width"]
@@ -1039,14 +1315,20 @@ def _build_single_stair(
     land_meshes = catalogs.get_best_modl_meshes(cat.land_modl, variant_hash=sv, include_colors=True) if (cat and cat.land_modl[2]) else []
     is_tiled = bool(cat.is_tiled) if cat else False
 
-    side_l_meshes = []
-    side_r_meshes = []
-    if cat and cat.side_pairs:
-        lk, rk = cat.side_pairs[0]
-        if lk[2]:
-            side_l_meshes = catalogs.get_best_modl_meshes(lk, variant_hash=sv)
-        if rk[2]:
-            side_r_meshes = catalogs.get_best_modl_meshes(rk, variant_hash=sv)
+    side_pairs_cache: Dict[int, Tuple[list, list]] = {}
+
+    def _get_side_pair_meshes(sp_idx: int) -> Tuple[list, list]:
+        if sp_idx not in side_pairs_cache:
+            sl_m: list = []
+            sr_m: list = []
+            if cat and cat.side_pairs and 0 <= sp_idx < len(cat.side_pairs):
+                lk, rk = cat.side_pairs[sp_idx]
+                if lk[2]:
+                    sl_m = catalogs.get_best_modl_meshes(lk, variant_hash=sv)
+                if rk[2]:
+                    sr_m = catalogs.get_best_modl_meshes(rk, variant_hash=sv)
+            side_pairs_cache[sp_idx] = (sl_m, sr_m)
+        return side_pairs_cache[sp_idx]
 
     turn_idx = 0
     for ld in layout["landings"]:
@@ -1071,61 +1353,92 @@ def _build_single_stair(
                 total_w, width, mat_key=("stairs",),
             )
 
+    use_bot_modl = _should_use_bot_modl(lot, layout)
+    n_segs = len(segs)
     for seg in segs:
         seg_i = seg["seg_i"]
         steps = seg["steps"]
         cx, cz = seg["cx"], seg["cz"]
         cur_y = seg["top_y"]
         fx, fz, rx, rz = seg["fx"], seg["fz"], seg["rx"], seg["rz"]
+        top_r, top_l, bot_r, bot_l, flare_side_steps, top_fs, bot_fs = _stair_flare_params(st, n_segs, seg_i)
 
         for s_idx in range(steps):
-            is_last_overall = (seg_i == len(segs) - 1) and (s_idx == steps - 1)
+            is_last_overall = use_bot_modl and (seg_i == n_segs - 1) and (s_idx == steps - 1)
             use_meshes = bot_meshes if is_last_overall else step_meshes
-            sy_pos = cur_y - (s_idx + 1) * STEP_H
+            step_y_off = 0.01 if (seg_i == 0 and s_idx == 0) else 0.002
+            sy_pos = cur_y - (s_idx + 1) * STEP_H + step_y_off
             dist_f = (s_idx + 1) * STEP_D
             scx = cx + fx * dist_f
             scz = cz + fz * dist_f
 
+            flare_l = _flare_curve(s_idx, steps, top_l, bot_l, top_fs, bot_fs)
+            flare_r = _flare_curve(s_idx, steps, top_r, bot_r, top_fs, bot_fs)
+
             if use_meshes:
+                has_vc = _has_vertex_colors(use_meshes)
                 if is_tiled:
                     for ti in range(width):
-                        off_r = -w_f * 0.5 + float(ti)
-                        _append_modl_instance(
-                            stairs_md, use_meshes,
-                            scx + rx * off_r, sy_pos, scz + rz * off_r,
-                            fx, fz, rx, rz, 1.0, 1.0, 1.0, mat_key=("stairs",),
-                        )
-                elif _has_vertex_colors(use_meshes):
-                    off_r = -w_f * 0.5
+                        tile_l = flare_l if ti == 0 else 0.0
+                        tile_r = flare_r if ti == width - 1 else 0.0
+                        off_r = -w_f * 0.5 + float(ti) - tile_l
+                        tile_extra = tile_l + tile_r
+                        if tile_extra > RAIL_WALL_EPS:
+                            if has_vc:
+                                _append_modl_instance(
+                                    stairs_md, use_meshes,
+                                    scx + rx * off_r, sy_pos, scz + rz * off_r,
+                                    fx, fz, rx, rz, 1.0, 1.0, 1.0, mat_key=("stairs",), extra_w=tile_extra,
+                                )
+                            else:
+                                _append_modl_instance(
+                                    stairs_md, use_meshes,
+                                    scx + rx * off_r, sy_pos, scz + rz * off_r,
+                                    fx, fz, rx, rz, 1.0 + tile_extra, 1.0, 1.0, mat_key=("stairs",),
+                                )
+                        else:
+                            _append_modl_instance(
+                                stairs_md, use_meshes,
+                                scx + rx * off_r, sy_pos, scz + rz * off_r,
+                                fx, fz, rx, rz, 1.0, 1.0, 1.0, mat_key=("stairs",),
+                            )
+                elif has_vc:
+                    off_r = -w_f * 0.5 - flare_l
                     _append_modl_instance(
                         stairs_md, use_meshes,
                         scx + rx * off_r, sy_pos, scz + rz * off_r,
-                        fx, fz, rx, rz, 1.0, 1.0, 1.0, mat_key=("stairs",), extra_w=w_f - 1.0,
+                        fx, fz, rx, rz, 1.0, 1.0, 1.0, mat_key=("stairs",), extra_w=(w_f + flare_l + flare_r) - 1.0,
                     )
                 else:
-                    off_r = -w_f * 0.5
+                    off_r = -w_f * 0.5 - flare_l
                     _append_modl_instance(
                         stairs_md, use_meshes,
                         scx + rx * off_r, sy_pos, scz + rz * off_r,
-                        fx, fz, rx, rz, w_f, 1.0, 1.0, mat_key=("stairs",),
+                        fx, fz, rx, rz, w_f + flare_l + flare_r, 1.0, 1.0, mat_key=("stairs",),
                     )
-                if side_l_meshes:
-                    _append_modl_instance(
-                        stairs_md, side_l_meshes,
-                        scx - rx * (w_f * 0.5), sy_pos, scz - rz * (w_f * 0.5),
-                        fx, fz, rx, rz, 1.0, 1.0, 1.0, mat_key=("stairs",),
-                    )
-                if side_r_meshes:
-                    off_sr = w_f * 0.5 - 0.8
-                    _append_modl_instance(
-                        stairs_md, side_r_meshes,
-                        scx + rx * off_sr, sy_pos, scz + rz * off_sr,
-                        fx, fz, rx, rz, 1.0, 1.0, 1.0, mat_key=("stairs",),
-                    )
+                sp_idx = flare_side_steps - steps + s_idx
+                if cat and cat.side_pairs and 0 <= sp_idx < len(cat.side_pairs):
+                    bonus_l = _flare_side_bonus(s_idx, steps, flare_side_steps, bot_fs, flare_l)
+                    bonus_r = _flare_side_bonus(s_idx, steps, flare_side_steps, bot_fs, flare_r)
+                    if bonus_l > 0.0 or bonus_r > 0.0:
+                        sl_m, sr_m = _get_side_pair_meshes(sp_idx)
+                        if sl_m and bonus_l > 0.0:
+                            _append_modl_instance(
+                                stairs_md, sl_m,
+                                scx - rx * (w_f * 0.5 + flare_l), sy_pos, scz - rz * (w_f * 0.5 + flare_l),
+                                fx, fz, rx, rz, 1.0, 1.0, 1.0, mat_key=("stairs",),
+                            )
+                        if sr_m and bonus_r > 0.0:
+                            off_sr = w_f * 0.5 + flare_r - SIDE_PAIR_RIGHT_OFFSET
+                            _append_modl_instance(
+                                stairs_md, sr_m,
+                                scx + rx * off_sr, sy_pos, scz + rz * off_sr,
+                                fx, fz, rx, rz, 1.0, 1.0, 1.0, mat_key=("stairs",),
+                            )
             else:
                 _append_box_ts4(
-                    stairs_md, scx - rx * (w_f * 0.5), sy_pos, scz - rz * (w_f * 0.5),
-                    fx, fz, rx, rz, 0.0, w_f, 0.0, STEP_H, -STEP_D, 0.0, mat_key=("stairs",),
+                    stairs_md, scx - rx * (w_f * 0.5 + flare_l), sy_pos, scz - rz * (w_f * 0.5 + flare_l),
+                    fx, fz, rx, rz, 0.0, w_f + flare_l + flare_r, 0.0, STEP_H, -STEP_D, 0.0, mat_key=("stairs",),
                 )
 
     if catalogs is not None and key_rail[2] and ((flags16 & 0x0001) or flags16 == 0):
@@ -1329,6 +1642,7 @@ def build_stairs_and_ladders(lot, level: int) -> Tuple[MeshData, MeshData, MeshD
             top_rail_nodes=top_rail_nodes,
             layer0_wall_edges=layer0_wall_edges,
             layer0_wall_nodes=layer0_wall_nodes,
+            lot=lot,
         )
 
     if level_layouts:

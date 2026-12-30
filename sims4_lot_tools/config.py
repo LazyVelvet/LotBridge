@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 
-VERSION = "0.10.0"
+VERSION = "0.4.0"
 
 DEFAULT_GAME_ROOT = ""
-DEFAULT_SKIP_DIRS = ""
 DEFAULT_USE_EXTRA_DLC = False
 DEFAULT_EXTRA_DLC_DIR = ""
 DEFAULT_USE_MODS = False
@@ -49,6 +48,9 @@ POOL_WALL_TYPE = 0xE2E6DC49C73ED2D5
 
 WALL_HALF_THICK = 0.075
 SLAB_THICK = 0.25
+CEIL_DROP = 0.15
+SKIRT_INSET = 0.005
+WALL_TOP_DROP = 0.01
 ROOF_SLAB_THICK = 0.25
 
 TRIM_X_OFFSET_FOUND = 0.01
@@ -62,7 +64,7 @@ POOL_FND_TERRAIN_EPS = 0.015
 EMPTY_FRIEZE_INST = 0x1F1E
 DEFAULT_EXT_TRIM_INST = 0x1DEC
 
-RNDP_SEGS_BY_RADIUS = {2: 8, 4: 12, 6: 18}
+CURVED_ARC_SEGS_BY_RADIUS = {2: 8, 4: 12, 6: 18}
 CURVED_JUNCTION_GUARD_M = 0.1
 CURVED_VENT_ARC_FACTOR = 3.0 / 3.141592653589793
 
@@ -81,8 +83,6 @@ ROOF_STYLE_FALLBACK = {
     0x282B8: (7, 0, 0),
 }
 
-# =============================================================================
-# =============================================================================
 PARTITION_HEIGHT_FALLBACK = {
     0x16F18: 0.25, 0x16E78: 0.50, 0x16F19: 0.75, 0x16F1A: 1.00, 0x16F1B: 1.25,
     0x16E76: 1.50, 0x16F1C: 1.75, 0x16F1D: 2.00, 0x16F1E: 2.25, 0x16E77: 2.50,
@@ -106,6 +106,8 @@ CATEGORY_COLORS = {
     "walls": (0.88, 0.88, 0.86, 1.0),
     "partitions": (0.80, 0.82, 0.86, 1.0),
     "floors": (0.76, 0.73, 0.68, 1.0),
+    "wall_top_caps": (0.076, 0.130, 0.309, 1.0),  # approx sRGB (78, 101, 151) -> linear placeholder
+    "slab_edges": (0.283, 0.287, 0.296, 1.0),     # approx sRGB (144, 145, 147) -> linear placeholder
     "ceilings": (0.90, 0.90, 0.90, 1.0),
     "foundation": (0.52, 0.50, 0.48, 1.0),
     "platforms": (0.64, 0.60, 0.55, 1.0),
@@ -119,7 +121,7 @@ CATEGORY_COLORS = {
     "openings": (0.76, 0.72, 0.66, 1.0),
     "objects": (0.74, 0.70, 0.64, 1.0),
     "roofs": (0.56, 0.30, 0.24, 1.0),
-    "roof_underside": (0.4, 0.4, 0.4, 1.0),
+    "roof_underside": (0.132868, 0.132868, 0.132868, 1.0),
     "roof_trims": (0.86, 0.84, 0.80, 1.0),
     "roof_walls": (0.85, 0.84, 0.80, 1.0),
     "roof_glass": (0.62, 0.82, 0.90, 0.42),

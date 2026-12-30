@@ -13,8 +13,6 @@ BLUEPRINT_MAGIC = 0xFEA1BAAD
 BLUEPRINT_MAGIC_BYTES = b"\xAD\xBA\xA1\xFE"
 
 
-# =============================================================================
-# =============================================================================
 
 def snappy_decompress(src: bytes) -> bytes:
     n = len(src)
@@ -84,8 +82,6 @@ def unwrap_blueprint_bytes(raw: bytes) -> bytes:
     raise ValueError("Unknown file format (expected a .blueprint with Snappy or 0xFEA1BAAD)")
 
 
-# =============================================================================
-# =============================================================================
 
 _KEY_RE = re.compile(r"(0x[0-9a-f]{16})$", re.I)
 
@@ -193,8 +189,6 @@ def load_blueprint_file(path: str) -> Tuple[bytes, str, Optional[Tuple[int, int]
     raise ValueError("Expected a .blueprint, .bin, or .zip file")
 
 
-# =============================================================================
-# =============================================================================
 
 class BinReader:
     __slots__ = ("data", "pos", "end")
@@ -354,8 +348,6 @@ def refpack_decompress(src: bytes) -> bytes:
     return bytes(out[:size])
 
 
-# =============================================================================
-# =============================================================================
 
 @dataclass
 class RawLotObject:
@@ -470,8 +462,6 @@ def parse_outer_blueprint(dec: bytes) -> Tuple[int, bytes, Dict[int, bytes]]:
     return bp_ver, proto_bytes, chunks
 
 
-# =============================================================================
-# =============================================================================
 
 def parse_lot_header(buf: bytes) -> dict:
     r = BinReader(buf)
@@ -481,8 +471,8 @@ def parse_lot_header(buf: bytes) -> dict:
     max_level = r.i8()
     num_levels = max(0, max_level - min_level + 1)
     wall_heights = [r.f32() for _ in range(num_levels)]
-    f_2d0 = r.f32() if (lot_ver >= 6 and r.rem() >= 4) else 0.0
-    f_2d4 = r.f32() if (lot_ver >= 16 and r.rem() >= 4) else 0.0
+    above_z_offset = r.f32() if (lot_ver >= 6 and r.rem() >= 4) else 0.0
+    below_z_offset = r.f32() if (lot_ver >= 16 and r.rem() >= 4) else 0.0
     return {
         "lot_ver": lot_ver,
         "flags": flags,
@@ -490,8 +480,8 @@ def parse_lot_header(buf: bytes) -> dict:
         "max_level": max_level,
         "num_levels": num_levels,
         "wall_heights": wall_heights,
-        "f_2d0": f_2d0,
-        "f_2d4": f_2d4,
+        "above_z_offset": above_z_offset,
+        "below_z_offset": below_z_offset,
     }
 
 
@@ -660,8 +650,8 @@ def parse_blocks(buf: bytes) -> List[dict]:
         level = r.i8()
         kind = r.u8() if blk_ver > 0x18 else 0
         flags = r.u16() if blk_ver > 0x23 else 0
-        b80 = r.u8()
-        b81 = r.u8() if blk_ver > 0x1B else 0
+        has_floor = r.u8()
+        has_ceiling = r.u8() if blk_ver > 0x1B else 0
         base_z = r.f32()
         floor_offset = r.f32() if blk_ver > 0x21 else 0.0
         if 0x1F <= blk_ver <= 0x20:
@@ -715,7 +705,7 @@ def parse_blocks(buf: bytes) -> List[dict]:
             _ = r.u8()
         blocks.append({
             "ver": blk_ver, "id": blk_id, "level": level, "kind": kind,
-            "flags": flags, "b80": b80, "b81": b81,
+            "flags": flags, "has_floor": has_floor, "has_ceiling": has_ceiling,
             "base_z": base_z, "floor_offset": floor_offset,
             "contours": contours, "palette": palette,
         })
@@ -834,9 +824,9 @@ def parse_stairs(buf: bytes) -> dict:
             flags16 = 0
             flag_b = 0
             f_extra = (0.0, 0.0, 0.0, 0.0)
-            b7c = 0
-            u80 = 0
-            u82 = 0
+            flare_side_steps = 0
+            rail_start_step = 0
+            rail_end_step = 0
             if ver >= 8:
                 flags16 = r.u16()
                 flag_b = r.u8()
@@ -844,15 +834,15 @@ def parse_stairs(buf: bytes) -> dict:
                     if ver < 15:
                         _legacy_b = r.u8()
                     f_extra = (r.f32(), r.f32(), r.f32(), r.f32())
-                    b7c = r.u8() if ver >= 15 else 0
+                    flare_side_steps = r.u8() if ver >= 15 else 0
                     for s in segs:
                         s_a = r.u16() & 0x3FF
                         s_b = r.u16() & 0x3FF
                         s_c = (r.u8() & 0x0F) if ver >= 15 else 0
                         s.extend([s_a, s_b, s_c])
                 if ver >= 14:
-                    u80 = r.u16()
-                    u82 = r.u16()
+                    rail_start_step = r.u16()
+                    rail_end_step = r.u16()
             else:
                 r.skip(5)
                 if ver >= 5:
@@ -868,7 +858,7 @@ def parse_stairs(buf: bytes) -> dict:
                 "key_stair": key_stair, "key_rail": key_rail,
                 "key_wall": key_wall, "key_trim": key_trim,
                 "flags16": flags16, "flag_b": flag_b, "f_extra": f_extra,
-                "b7c": b7c, "u80": u80, "u82": u82,
+                "flare_side_steps": flare_side_steps, "rail_start_step": rail_start_step, "rail_end_step": rail_end_step,
             })
     return {"ver": ver, "stairs": lists[0], "ladders": lists[1]}
 

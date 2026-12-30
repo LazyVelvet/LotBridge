@@ -24,6 +24,27 @@ def s4_mat_key(mat_info, fallback: tuple) -> tuple:
     )
 
 
+def s4_roof_mat_key(mat_info, fallback: tuple) -> tuple:
+    if mat_info is None:
+        return fallback
+    if not mat_info.diffuse_inst and not mat_info.shader_hash:
+        return fallback
+    du, dv = mat_info.diffuse_uv_scale
+    return (
+        "s4_roof_mat",
+        int(mat_info.diffuse_inst),
+        int(mat_info.shader_hash),
+        round(float(mat_info.alpha_threshold), 3),
+        tuple(mat_info.tint),
+        1 if mat_info.double_sided else 0,
+        round(float(mat_info.transparency), 3),
+        int(mat_info.diffuse_grp),
+        int(getattr(mat_info, "ridge_inst", 0)),
+        int(getattr(mat_info, "ridge_grp", 0)),
+        (round(float(du), 4), round(float(dv), 4)),
+    )
+
+
 def s4_water_mat_key(water_info, fallback: tuple) -> tuple:
     if water_info is None or not water_info.diffuse_inst:
         return fallback
@@ -118,6 +139,7 @@ class MeshData:
     mat_keys: List[tuple] = field(default_factory=list)                  # per-face material key
     colors: List[List[Tuple[float, float, float, float]]] = field(default_factory=list)  # per-face Color0 (optional)
     cutout_uvs: List[List[Tuple[float, float]]] = field(default_factory=list)            # per-face CutoutUV (optional)
+    atlas_uvs: List[List[Tuple[float, float]]] = field(default_factory=list)             # per-face UVAtlas (TEXCOORD0, optional)
     smooth: bool = False
     np_verts: Optional[np.ndarray] = None        # (V, 3) float32
     np_tris: Optional[np.ndarray] = None         # (T, 3) int32
@@ -172,10 +194,17 @@ class MeshData:
             else:
                 for f in other.faces:
                     self.cutout_uvs.append([(0.0, 0.0)] * len(f))
+        if self.atlas_uvs or other.atlas_uvs:
+            if len(self.atlas_uvs) < prev_faces:
+                for f in self.faces[:prev_faces]:
+                    self.atlas_uvs.append([(0.5, 0.875)] * len(f))
+            if other.atlas_uvs and len(other.atlas_uvs) == len(other.faces):
+                self.atlas_uvs.extend(other.atlas_uvs)
+            else:
+                for f in other.faces:
+                    self.atlas_uvs.append([(0.5, 0.875)] * len(f))
 
 
-# =============================================================================
-# =============================================================================
 
 def poly_signed_area(pts: Sequence[Tuple[float, float]]) -> float:
     n = len(pts)
@@ -206,8 +235,8 @@ def point_in_poly(x: float, y: float, poly: Sequence[Tuple[float, float]]) -> bo
 
 def expand_contour_with_arcs(contour, segs_per_radius: Dict[int, int] = None) -> List[Tuple[float, float]]:
     if segs_per_radius is None:
-        from ..config import RNDP_SEGS_BY_RADIUS
-        segs_per_radius = RNDP_SEGS_BY_RADIUS
+        from ..config import CURVED_ARC_SEGS_BY_RADIUS
+        segs_per_radius = CURVED_ARC_SEGS_BY_RADIUS
     pts = contour.pts
     if not contour.arcs:
         return [(float(x), float(y)) for x, y in pts]
@@ -232,7 +261,7 @@ def expand_contour_with_arcs(contour, segs_per_radius: Dict[int, int] = None) ->
             arc = arc_start[i]
             rad_key = int(round(arc.radius))
             if rad_key not in segs_per_radius:
-                raise ValueError(f"Unknown RNDP arc radius: {arc.radius} (allowed {sorted(segs_per_radius)})")
+                raise ValueError(f"Unknown curved arc radius: {arc.radius} (allowed {sorted(segs_per_radius)})")
             nseg = segs_per_radius[rad_key]
             cx, cy = arc.center
             r = arc.radius
@@ -322,8 +351,6 @@ def clip_triangle_by_poly(tri: List[Tuple[float, float]], clip_poly: List[Tuple[
     return out
 
 
-# =============================================================================
-# =============================================================================
 
 def _pt_in_tri(px, py, ax, ay, bx, by, cx, cy) -> bool:
     d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by)
@@ -414,7 +441,7 @@ def _segs_strict_intersect(ax, ay, bx, by, cx, cy, dx, dy) -> bool:
     d2 = ccw(ax, ay, bx, by, dx, dy)
     d3 = ccw(cx, cy, dx, dy, ax, ay)
     d4 = ccw(cx, cy, dx, dy, bx, by)
-    return ((d1 > 1e-9 and d2 < -1e-9) or (d1 < -1e-9 and d2 > 1e-9)) and \
+    return ((d1 > 1e-9 and d2 < -1e-9) or (d1 < -1e-9 and d2 > 1e-9)) and\
            ((d3 > 1e-9 and d4 < -1e-9) or (d3 < -1e-9 and d4 > 1e-9))
 
 
@@ -461,8 +488,8 @@ def triangulate_2d_with_holes(
                 if j == ia or j == ib or j == ic:
                     continue
                 px, py = verts[j]
-                if (abs(px - ax) < 1e-8 and abs(py - ay) < 1e-8) or \
-                   (abs(px - bx) < 1e-8 and abs(py - by) < 1e-8) or \
+                if (abs(px - ax) < 1e-8 and abs(py - ay) < 1e-8) or\
+                   (abs(px - bx) < 1e-8 and abs(py - by) < 1e-8) or\
                    (abs(px - cx) < 1e-8 and abs(py - cy) < 1e-8):
                     continue
                 if _pt_in_tri(px, py, ax, ay, bx, by, cx, cy):
