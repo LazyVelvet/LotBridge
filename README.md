@@ -10,7 +10,7 @@ Import `.blueprint` lots from The Sims 4 directly into Blender — no Sims 4 Stu
 
 *Example lot built by **SKYSOUL8** (from the Gallery). Imported with LotBridge **v0.4.0-alpha**.*
 
-### 👉 [Download Latest Release (.zip)](https://github.com/LazyVelvet/LotBridge/releases/latest) • [Join Discord](https://discord.gg/4FjSYQGpug)
+### 👉 [Download Latest Release (.zip)](https://github.com/LazyVelvet/LotBridge/releases/latest) • [Join Discord](https://discord.gg/4FjSYQGpug) • [Watch Demo (YouTube)](https://www.youtube.com/watch?v=WX2F_LkVP94)
 
 ---
 
